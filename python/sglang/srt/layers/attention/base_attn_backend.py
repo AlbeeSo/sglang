@@ -90,7 +90,18 @@ class AttentionBackend(ABC):
         if forward_batch.forward_mode.is_idle():
             return q.new_empty(q.shape[0], layer.tp_q_head_num * layer.v_head_dim)
         elif forward_batch.forward_mode.is_decode():
-            return self.forward_decode(
+            kse = getattr(forward_batch, "kse_controller", None)
+            # Skip KSE hooks when backend handles KSE natively (CUDA graph mode)
+            fm = getattr(self, "forward_metadata", None)
+            kse_native = fm is not None and getattr(fm, "kse_kv_indices", None) is not None
+            if kse is not None and not kse_native:
+                q_kse = q.view(forward_batch.batch_size, -1, layer.qk_head_dim)
+                forward_metadata = kse.before_attention(
+                    q_kse, layer.layer_id, forward_batch, fm
+                )
+                if forward_metadata is not None:
+                    self.forward_metadata = forward_metadata
+            output = self.forward_decode(
                 q,
                 k,
                 v,
@@ -99,6 +110,9 @@ class AttentionBackend(ABC):
                 save_kv_cache=save_kv_cache,
                 **kwargs,
             )
+            if kse is not None and not kse_native:
+                kse.after_attention(layer.layer_id, forward_batch)
+            return output
         elif forward_batch.forward_mode.is_mixed() and is_npu():
             return self.forward_mixed(
                 q,

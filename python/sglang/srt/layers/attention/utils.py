@@ -52,6 +52,180 @@ def create_flashinfer_kv_indices_triton(
         tl.store(kv_indices_ptr + kv_indices_offset + offset, data, mask=mask)
 
 
+@triton.jit
+def create_streaming_llm_kv_indices_triton(
+    req_to_token_ptr,  # [max_batch, max_context_len]
+    req_pool_indices_ptr,
+    seq_lens_ptr,
+    kse_lens_ptr,  # output: actual sparse len per request
+    kv_indptr,
+    kv_indices_ptr,
+    req_to_token_ptr_stride: tl.constexpr,
+    num_sink_tokens: tl.constexpr,
+    window_size: tl.constexpr,
+    min_seq_len: tl.constexpr,
+):
+    """Generate KV indices for StreamingLLM: sink tokens + sliding window.
+
+    For each request:
+      - If seq_len < min_seq_len: use all tokens (dense path)
+      - Else: use first num_sink_tokens + last window_size tokens
+    """
+    BLOCK_SIZE: tl.constexpr = 512
+    pid = tl.program_id(axis=0)
+
+    req_pool_index = tl.load(req_pool_indices_ptr + pid)
+    kv_indices_offset = tl.load(kv_indptr + pid)
+    seq_len = tl.load(seq_lens_ptr + pid).to(tl.int32)
+
+    if seq_len < min_seq_len:
+        # Dense path: copy all tokens
+        kse_len = seq_len
+        tl.store(kse_lens_ptr + pid, kse_len)
+        num_loop = tl.cdiv(seq_len, BLOCK_SIZE)
+        for i in range(num_loop):
+            offset = tl.arange(0, BLOCK_SIZE).to(tl.int64) + i * BLOCK_SIZE
+            mask = offset < seq_len
+            data = tl.load(
+                req_to_token_ptr
+                + req_pool_index * req_to_token_ptr_stride
+                + offset,
+                mask=mask,
+            )
+            tl.store(kv_indices_ptr + kv_indices_offset + offset, data, mask=mask)
+    else:
+        # Sparse path: sink + window
+        actual_window = tl.minimum(window_size, seq_len - num_sink_tokens)
+        kse_len = num_sink_tokens + actual_window
+        tl.store(kse_lens_ptr + pid, kse_len)
+
+        # Copy sink tokens [0, num_sink_tokens)
+        num_sink_loops = tl.cdiv(num_sink_tokens, BLOCK_SIZE)
+        for i in range(num_sink_loops):
+            offset = tl.arange(0, BLOCK_SIZE).to(tl.int64) + i * BLOCK_SIZE
+            mask = offset < num_sink_tokens
+            data = tl.load(
+                req_to_token_ptr
+                + req_pool_index * req_to_token_ptr_stride
+                + offset,
+                mask=mask,
+            )
+            tl.store(kv_indices_ptr + kv_indices_offset + offset, data, mask=mask)
+
+        # Copy window tokens [seq_len - actual_window, seq_len)
+        window_start = seq_len - actual_window
+        num_window_loops = tl.cdiv(actual_window, BLOCK_SIZE)
+        for i in range(num_window_loops):
+            offset = tl.arange(0, BLOCK_SIZE).to(tl.int64) + i * BLOCK_SIZE
+            mask = offset < actual_window
+            data = tl.load(
+                req_to_token_ptr
+                + req_pool_index * req_to_token_ptr_stride
+                + window_start
+                + offset,
+                mask=mask,
+            )
+            tl.store(
+                kv_indices_ptr + kv_indices_offset + num_sink_tokens + offset,
+                data,
+                mask=mask,
+            )
+
+
+@triton.jit
+def quest_csr_fill_triton(
+    selected_indices_ptr,  # [num_layers, bs, max_sel] int32 — selected page indices
+    valid_lengths_ptr,     # [num_layers, bs] int32 — num selected pages per (layer, req)
+    sparse_mask_ptr,       # [bs] bool — whether request uses sparse attention
+    req_to_token_ptr,      # [max_batch, max_context_len] — logical→physical token map
+    req_pool_indices_ptr,  # [bs] int32 — pool indices for requests
+    seq_lens_ptr,          # [bs] int32 — sequence lengths
+    indptr_flat_ptr,       # [num_layers, max_bs+1] int32 — output CSR indptr
+    indices_flat_ptr,      # [num_layers, per_layer_size] int64 — output CSR indices
+    full_indptr_ptr,       # [max_bs+1] int32 — dense fallback indptr
+    full_indices_ptr,      # [total] int64 — dense fallback indices
+    req_to_token_stride: tl.constexpr,
+    sel_stride_0: tl.constexpr,        # num_layers stride for selected_indices
+    sel_stride_1: tl.constexpr,        # bs stride for selected_indices
+    vl_stride: tl.constexpr,           # num_layers stride for valid_lengths
+    indptr_stride: tl.constexpr,       # num_layers stride for indptr_flat
+    indices_stride: tl.constexpr,      # num_layers stride for indices_flat
+    num_reqs,                          # runtime: actual number of requests
+    page_size: tl.constexpr,
+):
+    """Fill per-layer CG buffers from page selection results.
+
+    Grid: (num_layers,) — one program per layer.
+    Each program expands selected pages to physical token indices for all requests.
+    """
+    PAGE_BLOCK: tl.constexpr = 64
+    COPY_BLOCK: tl.constexpr = 512
+    lid = tl.program_id(axis=0)
+
+    indptr_base = lid * indptr_stride
+    indices_base = lid * indices_stride
+    sel_layer_base = lid * sel_stride_0
+    vl_layer_base = lid * vl_stride
+
+    tl.store(indptr_flat_ptr + indptr_base, 0)
+
+    offset = 0
+    for req_idx in range(num_reqs):
+        is_sparse = tl.load(sparse_mask_ptr + req_idx)
+        seq_len = tl.load(seq_lens_ptr + req_idx).to(tl.int32)
+
+        if is_sparse:
+            n_sel = tl.load(valid_lengths_ptr + vl_layer_base + req_idx).to(tl.int32)
+            req_pool_idx = tl.load(req_pool_indices_ptr + req_idx)
+            count = 0
+
+            for p in range(n_sel):
+                page_logical = tl.load(
+                    selected_indices_ptr + sel_layer_base + req_idx * sel_stride_1 + p
+                ).to(tl.int32)
+                page_start = page_logical * page_size
+
+                tok_offsets = tl.arange(0, PAGE_BLOCK).to(tl.int64)
+                tok_mask = (tok_offsets < page_size) & ((page_start + tok_offsets) < seq_len)
+                phys = tl.load(
+                    req_to_token_ptr
+                    + req_pool_idx * req_to_token_stride
+                    + page_start
+                    + tok_offsets,
+                    mask=tok_mask,
+                    other=0,
+                )
+                tl.store(
+                    indices_flat_ptr + indices_base + offset + count + tok_offsets,
+                    phys,
+                    mask=tok_mask,
+                )
+                count += tl.sum(tok_mask.to(tl.int32))
+
+            offset += count
+        else:
+            d_start = tl.load(full_indptr_ptr + req_idx).to(tl.int32)
+            d_end = tl.load(full_indptr_ptr + req_idx + 1).to(tl.int32)
+            count = d_end - d_start
+
+            num_loops = tl.cdiv(count, COPY_BLOCK)
+            for i in range(num_loops):
+                blk_off = tl.arange(0, COPY_BLOCK).to(tl.int64) + i * COPY_BLOCK
+                blk_mask = blk_off < count
+                data = tl.load(
+                    full_indices_ptr + d_start + blk_off,
+                    mask=blk_mask,
+                    other=0,
+                )
+                tl.store(
+                    indices_flat_ptr + indices_base + offset + blk_off,
+                    data,
+                    mask=blk_mask,
+                )
+            offset += count
+
+        tl.store(indptr_flat_ptr + indptr_base + req_idx + 1, offset)
+
 def get_num_page_per_block_flashmla(page_size: int = 64) -> int:
     num_page_per_block = _FLASHMLA_CREATE_KV_BLOCK_SIZE // page_size
     return num_page_per_block

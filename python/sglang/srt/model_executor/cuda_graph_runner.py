@@ -570,6 +570,13 @@ class CudaGraphRunner:
             self.max_bs, self.max_num_token
         )
 
+        # KSE Quest: wire adapter to backend's CG buffers + init contiguous buffers.
+        # Buffer allocation happens in triton_backend.init_cuda_graph_state() because
+        # kse_controller is not yet created at this point (it's initialized after
+        # init_device_graphs in model_runner). The adapter wiring is done lazily
+        # in replay_prepare when kse_controller is available.
+        # See also: _maybe_init_kse_cg_adapter() called from replay_prepare().
+
         # Init PDMux if needed
         self.maybe_init_pdmux()
         self.seq_len_fill_value = (
@@ -635,6 +642,33 @@ class CudaGraphRunner:
             raise Exception(
                 f"Capture cuda graph failed: {e}\n{CUDA_GRAPH_CAPTURE_FAILED_MSG}"
             )
+
+    def _init_kse_cg_adapter(self, kse_ctrl, attn_backend):
+        """Wire the KSE adapter to the backend's CG buffers (lazy, once).
+
+        Called on first CG replay because kse_controller is not available
+        during __init__ (it's created after init_device_graphs).
+        """
+        kse_ctrl._init_layer_ids()
+        if hasattr(attn_backend, "quest_kv_indptr_bufs"):
+            kse_ctrl.adapter.set_cuda_graph_buffers(
+                kse_ctrl._batch_layer_ids,
+                indptr_bufs=attn_backend.quest_kv_indptr_bufs,
+                indices_bufs=attn_backend.quest_kv_indices_bufs,
+            )
+        if hasattr(kse_ctrl.policy, "init_contiguous_buffers"):
+            k_buf = kse_ctrl.token_to_kv_pool.get_key_buffer(
+                kse_ctrl.config.start_layer
+            )
+            pool_size = k_buf.shape[0]
+            kse_ctrl.policy.init_contiguous_buffers(
+                kse_ctrl.config.start_layer,
+                kse_ctrl._end_layer,
+                k_buf.shape[1],
+                k_buf.shape[2],
+                pool_size,
+            )
+        self._kse_adapter_wired = True
 
     def maybe_init_pdmux(self):
         if self.enable_pdmux:
@@ -1103,6 +1137,27 @@ class CudaGraphRunner:
             forward_batch.spec_info,
             seq_lens_cpu=buffers.seq_lens_cpu[:bs],
         )
+
+        # KSE: wire adapter to backend buffers (lazy, once) + fill CG buffers
+        kse_ctrl = getattr(self.model_runner, "kse_controller", None)
+        if (
+            kse_ctrl is not None
+            and kse_ctrl.config.policy_name == "quest"
+            and self.capture_forward_mode.is_decode_or_idle()
+        ):
+            if not getattr(self, "_kse_adapter_wired", False):
+                self._init_kse_cg_adapter(kse_ctrl, attn_backend)
+            kse_ctrl.prepare_cuda_graph_replay(
+                forward_batch, attn_backend, bs
+            )
+        if (
+            kse_ctrl is not None
+            and kse_ctrl.config.policy_name in ("chunkkv", "streaming_llm")
+            and self.capture_forward_mode.is_decode_or_idle()
+        ):
+            kse_ctrl.prepare_uniform_cuda_graph_replay(
+                forward_batch, attn_backend, bs
+            )
 
         # Store fields
         self.raw_bs = raw_bs

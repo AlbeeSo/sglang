@@ -9,7 +9,10 @@ import triton.language as tl
 
 from sglang.srt.configs.model_config import AttentionArch
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
-from sglang.srt.layers.attention.utils import create_flashinfer_kv_indices_triton
+from sglang.srt.layers.attention.utils import (
+    create_flashinfer_kv_indices_triton,
+    create_streaming_llm_kv_indices_triton,
+)
 from sglang.srt.layers.dp_attention import get_attention_tp_size
 from sglang.srt.layers.radix_attention import AttentionType
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, ForwardMode
@@ -51,6 +54,10 @@ class ForwardMetadata:
     window_kv_indices: torch.Tensor
     window_num_kv_splits: torch.Tensor
     window_kv_offsets: torch.Tensor
+    # KSE (Kernel Sparse Execution) — per-layer sparse attention indices
+    kse_kv_indptr: Optional[torch.Tensor] = None
+    kse_kv_indices: Optional[torch.Tensor] = None
+    kse_num_kv_splits: Optional[torch.Tensor] = None
 
 
 class TritonAttnBackend(AttentionBackend):
@@ -176,6 +183,29 @@ class TritonAttnBackend(AttentionBackend):
                 (max_bs + 1,), dtype=torch.int64, device=model_runner.device
             )
 
+        # KSE (Kernel Sparse Execution) config for CUDA graph mode
+        server_args = model_runner.server_args
+        self.kse_enabled = getattr(server_args, "enable_kse", False)
+        if self.kse_enabled:
+            self.kse_policy = server_args.kse_policy
+            self.kse_num_sink_tokens = server_args.kse_num_sink_tokens
+            self.kse_window_size = server_args.kse_window_size
+            self.kse_min_seq_len = server_args.kse_min_seq_len
+            self.kse_start_layer = server_args.kse_start_layer
+            end_layer = server_args.kse_end_layer
+            self.kse_end_layer = (
+                end_layer
+                if end_layer > 0
+                else model_runner.model_config.num_hidden_layers
+            )
+            self.kse_num_layers = model_runner.model_config.num_hidden_layers
+            self.kse_page_size = server_args.kse_page_size
+            self.kse_budget_ratio = server_args.kse_token_budget_ratio
+            self.kse_num_recent_pages = server_args.kse_num_recent_pages
+            self.kse_kv_indptr = torch.zeros(
+                (max_bs + 1,), dtype=torch.int32, device=model_runner.device
+            )
+
         # Initialize forward metadata
         self.forward_metadata: ForwardMetadata = None
 
@@ -242,6 +272,9 @@ class TritonAttnBackend(AttentionBackend):
         window_kv_indices = None
         window_num_kv_splits = None
         window_kv_offsets = None
+        kse_kv_indptr = None
+        kse_kv_indices = None
+        kse_num_kv_splits = None
         spec_info = forward_batch.spec_info
 
         if forward_batch.forward_mode.is_decode_or_idle():
@@ -284,6 +317,45 @@ class TritonAttnBackend(AttentionBackend):
             else:
                 kv_indptr, kv_indices = spec_info.kv_indptr, spec_info.kv_indices
                 bs = kv_indptr.shape[0] - 1
+
+            # KSE StreamingLLM: fill sparse indices (non-CUDA-graph path)
+            kse_kv_indptr = None
+            kse_kv_indices = None
+            kse_num_kv_splits = None
+            if (
+                self.kse_enabled
+                and self.kse_policy == "streaming_llm"
+                and spec_info is None
+            ):
+                kse_max_len = self.kse_num_sink_tokens + self.kse_window_size
+                sparse_lens = torch.where(
+                    forward_batch.seq_lens >= self.kse_min_seq_len,
+                    torch.clamp(forward_batch.seq_lens, max=kse_max_len),
+                    forward_batch.seq_lens,
+                )
+                kse_kv_indptr = self.kse_kv_indptr
+                kse_kv_indptr[1 : bs + 1] = torch.cumsum(sparse_lens, dim=0)
+                kse_kv_indptr = kse_kv_indptr[: bs + 1]
+                kse_kv_indices = torch.empty(
+                    int(kse_kv_indptr[-1].item()), dtype=torch.int64, device=self.device
+                )
+                kse_lens = torch.empty(bs, dtype=torch.int32, device=self.device)
+                create_streaming_llm_kv_indices_triton[(bs,)](
+                    self.req_to_token,
+                    forward_batch.req_pool_indices,
+                    forward_batch.seq_lens,
+                    kse_lens,
+                    kse_kv_indptr,
+                    kse_kv_indices,
+                    self.req_to_token.stride(0),
+                    self.kse_num_sink_tokens,
+                    self.kse_window_size,
+                    self.kse_min_seq_len,
+                )
+                kse_num_kv_splits = torch.empty(
+                    bs, dtype=torch.int32, device=self.device
+                )
+                self.get_num_kv_splits(kse_num_kv_splits, sparse_lens)
 
             attn_logits = torch.empty(
                 (bs, self.num_head, self.max_kv_splits, self.v_head_dim),
@@ -436,6 +508,9 @@ class TritonAttnBackend(AttentionBackend):
             window_kv_indices,
             window_num_kv_splits,
             window_kv_offsets,
+            kse_kv_indptr=kse_kv_indptr,
+            kse_kv_indices=kse_kv_indices,
+            kse_num_kv_splits=kse_num_kv_splits,
         )
 
     def init_cuda_graph_state(
@@ -505,6 +580,87 @@ class TritonAttnBackend(AttentionBackend):
                 device=self.device,
             )
 
+        if self.kse_enabled and self.kse_policy == "streaming_llm":
+            kse_max_len = self.kse_num_sink_tokens + self.kse_window_size
+            self.cuda_graph_kse_kv_indices = torch.zeros(
+                (max_num_tokens * kse_max_len),
+                dtype=torch.int64,
+                device=self.device,
+            )
+            self.cuda_graph_kse_num_kv_splits = torch.full(
+                (max_num_tokens,),
+                self.max_kv_splits,
+                dtype=torch.int32,
+                device=self.device,
+            )
+            self.cuda_graph_kse_lens = torch.zeros(
+                (max_bs,),
+                dtype=torch.int32,
+                device=self.device,
+            )
+
+        if self.kse_enabled and self.kse_policy == "quest":
+            num_kse_layers = self.kse_end_layer - self.kse_start_layer
+            max_pages = (
+                self.max_context_len + self.kse_page_size - 1
+            ) // self.kse_page_size
+            max_sparse_pages = min(
+                int(self.kse_budget_ratio * max_pages)
+                + self.kse_num_recent_pages
+                + 1,
+                max_pages,
+            )
+            max_sparse = max_sparse_pages * self.kse_page_size
+            per_layer_size = max(max_bs * max_sparse, 1)
+            self.quest_kv_indptr_bufs = [
+                torch.zeros(max_bs + 1, dtype=torch.int32, device=self.device)
+                for _ in range(num_kse_layers)
+            ]
+            self.quest_kv_indices_bufs = [
+                torch.zeros(per_layer_size, dtype=torch.int64, device=self.device)
+                for _ in range(num_kse_layers)
+            ]
+            self.quest_num_kv_splits_bufs = [
+                torch.full(
+                    (max_bs,),
+                    self.max_kv_splits,
+                    dtype=torch.int32,
+                    device=self.device,
+                )
+                for _ in range(num_kse_layers)
+            ]
+            self.quest_kv_indptr_flat = torch.stack(self.quest_kv_indptr_bufs)
+            self.quest_kv_indices_flat = torch.stack(self.quest_kv_indices_bufs)
+            self.quest_num_kv_splits_flat = torch.stack(
+                self.quest_num_kv_splits_bufs
+            )
+            self.quest_cg_max_bs = max_bs
+            self.quest_num_kse_layers = num_kse_layers
+            self.quest_per_layer_size = per_layer_size
+
+        if self.kse_enabled and self.kse_policy == "chunkkv":
+            max_pages = (
+                self.max_context_len + self.kse_page_size - 1
+            ) // self.kse_page_size
+            max_sparse_pages = min(
+                int(self.kse_budget_ratio * max_pages)
+                + self.kse_num_recent_pages
+                + 1,
+                max_pages,
+            )
+            max_sparse = max_sparse_pages * self.kse_page_size
+            self.cuda_graph_kse_kv_indices = torch.zeros(
+                max(max_num_tokens * max_sparse, 1),
+                dtype=torch.int64,
+                device=self.device,
+            )
+            self.cuda_graph_kse_num_kv_splits = torch.full(
+                (max_num_tokens,),
+                self.max_kv_splits,
+                dtype=torch.int32,
+                device=self.device,
+            )
+
     def init_forward_metadata_capture_cuda_graph(
         self,
         bs: int,
@@ -556,6 +712,81 @@ class TritonAttnBackend(AttentionBackend):
                     )
             else:
                 kv_indptr, kv_indices = spec_info.kv_indptr, spec_info.kv_indices
+
+            # KSE StreamingLLM: fill sparse kv_indices (sink + window)
+            kse_kv_indptr = None
+            kse_kv_indices = None
+            kse_num_kv_splits = None
+            if (
+                self.kse_enabled
+                and self.kse_policy == "streaming_llm"
+                and spec_info is None
+            ):
+                kse_kv_indices = self.cuda_graph_kse_kv_indices
+                kse_num_kv_splits = self.cuda_graph_kse_num_kv_splits
+                kse_kv_indptr = self.kse_kv_indptr
+                kse_lens = self.cuda_graph_kse_lens
+                # Compute sparse lengths: min(seq_len, sink+window) for each request
+                kse_max_len = self.kse_num_sink_tokens + self.kse_window_size
+                sparse_lens = torch.where(
+                    seq_lens[:bs] >= self.kse_min_seq_len,
+                    torch.clamp(seq_lens[:bs], max=kse_max_len),
+                    seq_lens[:bs],
+                )
+                kse_kv_indptr[1 : bs + 1] = torch.cumsum(sparse_lens, dim=0)
+                kse_kv_indptr = kse_kv_indptr[: bs + 1]
+                create_streaming_llm_kv_indices_triton[(bs,)](
+                    self.req_to_token,
+                    req_pool_indices,
+                    seq_lens[:bs],
+                    kse_lens,
+                    kse_kv_indptr,
+                    kse_kv_indices,
+                    self.req_to_token.stride(0),
+                    self.kse_num_sink_tokens,
+                    self.kse_window_size,
+                    self.kse_min_seq_len,
+                )
+                self.get_num_kv_splits(kse_num_kv_splits[:bs], sparse_lens)
+
+            # KSE Quest: fill per-layer buffers with full-attention dummy data
+            if (
+                self.kse_enabled
+                and self.kse_policy == "quest"
+                and spec_info is None
+                and hasattr(self, "quest_kv_indptr_bufs")
+            ):
+                kse_kv_indptr = self.quest_kv_indptr_bufs[0]
+                kse_kv_indices = self.quest_kv_indices_bufs[0]
+                kse_num_kv_splits = self.quest_num_kv_splits_bufs[0]
+                total = int(kv_indptr[bs].item())
+                for lid_idx in range(len(self.quest_kv_indptr_bufs)):
+                    self.quest_kv_indptr_bufs[lid_idx][: bs + 1] = kv_indptr[
+                        : bs + 1
+                    ]
+                    safe = min(
+                        total,
+                        self.quest_kv_indices_bufs[lid_idx].shape[0],
+                    )
+                    self.quest_kv_indices_bufs[lid_idx][:safe] = kv_indices[
+                        :safe
+                    ]
+
+            # KSE ChunkKV: fill shared buffers with full-attention data for capture
+            if (
+                self.kse_enabled
+                and self.kse_policy == "chunkkv"
+                and spec_info is None
+            ):
+                kse_kv_indptr = self.kse_kv_indptr
+                kse_kv_indices = self.cuda_graph_kse_kv_indices
+                kse_num_kv_splits = self.cuda_graph_kse_num_kv_splits
+                kse_kv_indptr[1 : bs + 1] = torch.cumsum(seq_lens[:bs], dim=0)
+                kse_kv_indptr = kse_kv_indptr[: bs + 1]
+                total = int(kse_kv_indptr[-1].item())
+                safe = min(total, kse_kv_indices.shape[0])
+                kse_kv_indices[:safe] = kv_indices[:safe]
+                self.get_num_kv_splits(kse_num_kv_splits[:bs], seq_lens[:bs])
 
             attn_logits = self.cuda_graph_attn_logits
             attn_lse = self.cuda_graph_attn_lse
@@ -659,6 +890,9 @@ class TritonAttnBackend(AttentionBackend):
             window_kv_indices,
             window_num_kv_splits,
             window_kv_offsets,
+            kse_kv_indptr=kse_kv_indptr if forward_mode.is_decode_or_idle() else None,
+            kse_kv_indices=kse_kv_indices if forward_mode.is_decode_or_idle() else None,
+            kse_num_kv_splits=kse_num_kv_splits if forward_mode.is_decode_or_idle() else None,
         )
 
     def init_forward_metadata_replay_cuda_graph(
@@ -709,6 +943,66 @@ class TritonAttnBackend(AttentionBackend):
                     )
                     self.get_num_kv_splits(
                         window_num_kv_splits[:num_token], window_kv_lens[:bs]
+                    )
+
+                # KSE StreamingLLM: update sparse indices (independent of SWA)
+                if self.kse_enabled and self.kse_policy == "streaming_llm":
+                    kse_kv_indices = self.cuda_graph_kse_kv_indices
+                    kse_num_kv_splits = self.cuda_graph_kse_num_kv_splits
+                    kse_kv_indptr = self.kse_kv_indptr
+                    kse_lens = self.cuda_graph_kse_lens
+                    kse_max_len = self.kse_num_sink_tokens + self.kse_window_size
+                    sparse_lens = torch.where(
+                        seq_lens[:bs] >= self.kse_min_seq_len,
+                        torch.clamp(seq_lens[:bs], max=kse_max_len),
+                        seq_lens[:bs],
+                    )
+                    kse_kv_indptr[1 : bs + 1] = torch.cumsum(sparse_lens, dim=0)
+                    create_streaming_llm_kv_indices_triton[(bs,)](
+                        self.req_to_token,
+                        req_pool_indices[:bs],
+                        seq_lens[:bs],
+                        kse_lens,
+                        kse_kv_indptr,
+                        kse_kv_indices,
+                        self.req_to_token.stride(0),
+                        self.kse_num_sink_tokens,
+                        self.kse_window_size,
+                        self.kse_min_seq_len,
+                    )
+                    self.get_num_kv_splits(
+                        kse_num_kv_splits[:num_token], sparse_lens
+                    )
+                    self.forward_metadata.kse_kv_indptr = kse_kv_indptr[: bs + 1]
+                    self.forward_metadata.kse_kv_indices = kse_kv_indices
+                    self.forward_metadata.kse_num_kv_splits = kse_num_kv_splits
+
+                # KSE Quest: set sentinel so forward_decode uses per-layer buffers
+                if (
+                    self.kse_enabled
+                    and self.kse_policy == "quest"
+                    and hasattr(self, "quest_kv_indptr_bufs")
+                ):
+                    self.forward_metadata.kse_kv_indptr = (
+                        self.quest_kv_indptr_bufs[0]
+                    )
+                    self.forward_metadata.kse_kv_indices = (
+                        self.quest_kv_indices_bufs[0]
+                    )
+                    self.forward_metadata.kse_num_kv_splits = (
+                        self.quest_num_kv_splits_bufs[0]
+                    )
+
+                # KSE ChunkKV: set shared buffers (filled by controller)
+                if self.kse_enabled and self.kse_policy == "chunkkv":
+                    self.forward_metadata.kse_kv_indptr = (
+                        self.kse_kv_indptr[: bs + 1]
+                    )
+                    self.forward_metadata.kse_kv_indices = (
+                        self.cuda_graph_kse_kv_indices
+                    )
+                    self.forward_metadata.kse_num_kv_splits = (
+                        self.cuda_graph_kse_num_kv_splits
                     )
 
             else:
@@ -1075,12 +1369,31 @@ class TritonAttnBackend(AttentionBackend):
                     layer.v_scale,
                 )
 
-        if layer.sliding_window_size is not None and layer.sliding_window_size > -1:
+        use_kse = (
+            self.kse_enabled
+            and self.forward_metadata.kse_kv_indices is not None
+            and self.kse_start_layer <= layer.layer_id < self.kse_end_layer
+        )
+        if use_kse:
+            if self.kse_policy == "quest" and hasattr(
+                self, "quest_kv_indptr_bufs"
+            ):
+                layer_idx = layer.layer_id - self.kse_start_layer
+                kv_indptr = self.quest_kv_indptr_bufs[layer_idx]
+                kv_indices = self.quest_kv_indices_bufs[layer_idx]
+                num_kv_splits = self.quest_num_kv_splits_bufs[layer_idx]
+            else:
+                kv_indptr = self.forward_metadata.kse_kv_indptr
+                kv_indices = self.forward_metadata.kse_kv_indices
+                num_kv_splits = self.forward_metadata.kse_num_kv_splits
+        elif layer.sliding_window_size is not None and layer.sliding_window_size > -1:
             kv_indptr = self.forward_metadata.window_kv_indptr
             kv_indices = self.forward_metadata.window_kv_indices
+            num_kv_splits = self.forward_metadata.num_kv_splits
         else:
             kv_indptr = self.forward_metadata.kv_indptr
             kv_indices = self.forward_metadata.kv_indices
+            num_kv_splits = self.forward_metadata.num_kv_splits
 
         if layer.k_scale is not None and layer.v_scale is not None:
             k_descale = layer.k_scale_float
@@ -1098,7 +1411,7 @@ class TritonAttnBackend(AttentionBackend):
             kv_indices,
             self.forward_metadata.attn_logits,
             self.forward_metadata.attn_lse,
-            self.forward_metadata.num_kv_splits,
+            num_kv_splits,
             self.max_kv_splits,
             layer.scaling,
             k_descale,

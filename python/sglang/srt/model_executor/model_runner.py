@@ -137,6 +137,7 @@ from sglang.srt.model_executor.model_runner_kv_cache_mixin import (
     MemoryPoolConfig,
     ModelRunnerKVCacheMixin,
 )
+from sglang.srt.layers.kse import KSEConfig, KSEController, create_kse_controller
 from sglang.srt.model_executor.piecewise_cuda_graph_runner import (
     PiecewiseCudaGraphRunner,
 )
@@ -280,6 +281,7 @@ class ModelRunnerOutput:
     logits_output: Union[LogitsProcessorOutput, PPProxyTensors]
     can_run_graph: bool
     expert_distribution_metrics: Optional[ExpertDistributionMetrics] = None
+
 
 
 class ModelRunner(ModelRunnerKVCacheMixin):
@@ -626,6 +628,13 @@ class ModelRunner(ModelRunnerKVCacheMixin):
             self.graph_runner = None
             self.graph_mem_usage = 0
             self.init_attention_backend()
+
+        # Init KVCache Sparsity Engine (KSE) — must run after init_memory_pool
+        # and init_attention_backend so that token_to_kv_pool and
+        # server_args.attention_backend are both available.
+        self.kse_controller: Optional[KSEController] = None
+        if server_args.enable_kse:
+            self.init_kse_controller(server_args)
 
         if server_args.forward_hooks:
             register_forward_hooks(self.model, server_args.forward_hooks)
@@ -1811,6 +1820,79 @@ class ModelRunner(ModelRunnerKVCacheMixin):
                 .cuda()
             )
 
+    def init_kse_controller(self, server_args) -> None:
+        """Initialize the KVCache Sparsity Engine controller from ServerArgs.
+
+        The KSE backend is derived automatically from the active attention
+        backend so users do not need to configure it separately.
+        """
+        # Derive KSE backend from the active attention backend.
+        # sglang backend names map 1-to-1 to KSE adapter names.
+        attn_backend = server_args.attention_backend or "triton"
+        # Normalise flashattention variants (e.g. "fa3", "fa4") to "flashattention"
+        if attn_backend.startswith("fa") and attn_backend not in ("fa", "flashattention"):
+            kse_backend = "flashattention"
+        else:
+            kse_backend = attn_backend
+
+        policy_kwargs = {}
+        if server_args.kse_policy == "quest":
+            policy_kwargs = {
+                "token_budget_ratio": server_args.kse_token_budget_ratio,
+                "num_recent_pages": server_args.kse_num_recent_pages,
+                "cg_score_interval": server_args.kse_cg_score_interval,
+            }
+        elif server_args.kse_policy == "chunkkv":
+            policy_kwargs = {
+                "token_budget_ratio": server_args.kse_token_budget_ratio,
+                "num_recent_pages": server_args.kse_num_recent_pages,
+                "obs_window": server_args.kse_obs_window,
+            }
+        elif server_args.kse_policy == "streaming_llm":
+            policy_kwargs = {
+                "num_sink_tokens": server_args.kse_num_sink_tokens,
+                "window_size": server_args.kse_window_size,
+            }
+
+        kse_config = KSEConfig(
+            policy_name=server_args.kse_policy,
+            backend_name=kse_backend,
+            page_size=server_args.kse_page_size,
+            backend_page_size=server_args.page_size,
+            min_seq_len=server_args.kse_min_seq_len,
+            start_layer=server_args.kse_start_layer,
+            end_layer=server_args.kse_end_layer,
+            dense_layers=server_args.kse_dense_layers,
+            policy_kwargs=policy_kwargs,
+        )
+        self.kse_controller = create_kse_controller(
+            config=kse_config,
+            req_to_token_pool=self.req_to_token_pool,
+            token_to_kv_pool=self.token_to_kv_pool,
+            device=torch.device(self.device),
+        )
+        from sglang.srt.layers.kse.types import RetentionPolicy
+
+        retention = self.kse_controller.policy.retention_policy()
+        if server_args.kse_retention is not None:
+            retention = RetentionPolicy(server_args.kse_retention)
+        if retention != RetentionPolicy.MASK and not server_args.disable_radix_cache:
+            raise ValueError(
+                f"KSE retention policy '{retention.value}' requires "
+                "--disable-radix-cache (physical eviction is incompatible "
+                "with prefix sharing)."
+            )
+        logger.info(
+            "KSE enabled: policy=%s backend=%s page_size=%d min_seq_len=%d retention=%s",
+            server_args.kse_policy,
+            kse_backend,
+            server_args.kse_page_size,
+            server_args.kse_min_seq_len,
+            retention.value,
+        )
+
+
+
     def kernel_warmup(self):
         """
         Warmup and tune kernels before cuda graph capture.
@@ -2367,6 +2449,7 @@ class ModelRunner(ModelRunnerKVCacheMixin):
                 forward_batch.attn_backend = self.decode_attn_backend
             else:
                 self.attn_backend.init_forward_metadata(forward_batch)
+
         # FIXME: add pp_proxy_tensors arg to all models
         kwargs = {}
         if self.support_pp:
@@ -2536,13 +2619,48 @@ class ModelRunner(ModelRunnerKVCacheMixin):
             and self.graph_runner.can_run(forward_batch)
         )
 
+        # KSE: reset at start of decode step (both CG and non-CG paths)
+        if (
+            forward_batch.forward_mode.is_decode()
+            and self.kse_controller is not None
+        ):
+            self.kse_controller.before_forward(forward_batch)
+
+        # KSE Quest+CG: force non-CG for the first decode step so that
+        # before_attention can cache queries for subsequent CG steps.
+        if (
+            can_run_graph
+            and self.kse_controller is not None
+            and forward_batch.forward_mode.is_decode()
+            and not self.kse_controller.has_cached_queries_for_cg()
+        ):
+            can_run_graph = False
+
+        # KSE Quest+CG: force non-CG periodically to refresh cached queries
+        if (
+            can_run_graph
+            and self.kse_controller is not None
+            and forward_batch.forward_mode.is_decode()
+            and self.kse_controller.needs_query_refresh()
+        ):
+            can_run_graph = False
+
         if can_run_graph:
             ret = self.graph_runner.replay(
                 forward_batch,
                 skip_attn_backend_init=skip_attn_backend_init,
                 pp_proxy_tensors=pp_proxy_tensors,
             )
-            return ModelRunnerOutput(logits_output=ret, can_run_graph=can_run_graph)
+            # KSE: update policy state after CG forward
+            if (
+                self.kse_controller is not None
+                and forward_batch.forward_mode.is_decode()
+            ):
+                self.kse_controller.after_cuda_graph_forward(forward_batch)
+            return ModelRunnerOutput(
+                logits_output=ret,
+                can_run_graph=can_run_graph,
+            )
 
         # For MLP sync
         if forward_batch.global_num_tokens_cpu is not None:
@@ -2583,6 +2701,9 @@ class ModelRunner(ModelRunnerKVCacheMixin):
                 skip_attn_backend_init=skip_attn_backend_init,
                 pp_proxy_tensors=pp_proxy_tensors,
             )
+            # KSE: build KV representations and optionally evict after prefill
+            if self.kse_controller is not None:
+                self.kse_controller.after_prefill(forward_batch)
         elif forward_batch.forward_mode.is_idle():
             ret = self.forward_idle(forward_batch, pp_proxy_tensors=pp_proxy_tensors)
         else:
@@ -2594,7 +2715,10 @@ class ModelRunner(ModelRunnerKVCacheMixin):
         ):
             forward_batch.post_forward_mlp_sync_batch(ret)
 
-        return ModelRunnerOutput(logits_output=ret, can_run_graph=can_run_graph)
+        return ModelRunnerOutput(
+            logits_output=ret,
+            can_run_graph=can_run_graph,
+        )
 
     def _preprocess_logits(
         self, logits_output: LogitsProcessorOutput, sampling_info: SamplingBatchInfo

@@ -727,6 +727,7 @@ class PiecewiseCudaGraphRunner:
             top_p_normalized_logprobs=forward_batch.top_p_normalized_logprobs,
             top_p=forward_batch.top_p,
             dimensions=forward_batch.dimensions,
+            kse_controller=forward_batch.kse_controller,
         )
 
         if out_cache_loc_swa is not None:

@@ -582,6 +582,22 @@ class ServerArgs:
     ds_heavy_channel_type: str = "qk"
     ds_sparse_decode_threshold: int = 4096
 
+    # KVCache Sparsity Engine (KSE)
+    enable_kse: bool = False
+    kse_policy: str = "quest"
+    kse_page_size: int = 32
+    kse_min_seq_len: int = 2048
+    kse_start_layer: int = 0
+    kse_end_layer: int = -1
+    kse_token_budget_ratio: float = 0.3
+    kse_num_recent_pages: int = 4
+    kse_num_sink_tokens: int = 4
+    kse_window_size: int = 1024
+    kse_cg_score_interval: int = 1
+    kse_obs_window: int = 32
+    kse_retention: Optional[str] = None
+    kse_dense_layers: int = 0
+
     # Offloading
     cpu_offload_gb: int = 0
     offload_group_size: int = -1
@@ -899,6 +915,7 @@ class ServerArgs:
             )
             envs.SGLANG_SPEC_NAN_DETECTION.set(True)
             envs.SGLANG_SPEC_OOB_DETECTION.set(True)
+
 
     def _handle_prefill_delayer_env_compat(self):
         if envs.SGLANG_SCHEDULER_DECREASE_PREFILL_IDLE.get():
@@ -4961,6 +4978,93 @@ class ServerArgs:
             help="The minimum decode sequence length required before the double-sparsity backend switches from the dense fallback to the sparse decode kernel.",
         )
 
+        # KVCache Sparsity Engine (KSE)
+        parser.add_argument(
+            "--enable-kse",
+            action="store_true",
+            help="Enable the KVCache Sparsity Engine (KSE) for sparse attention during decode.",
+        )
+        parser.add_argument(
+            "--kse-policy",
+            type=str,
+            default=ServerArgs.kse_policy,
+            help="KSE sparsity policy name. Built-in options: 'quest', 'streaming_llm'.",
+        )
+        parser.add_argument(
+            "--kse-page-size",
+            type=int,
+            default=ServerArgs.kse_page_size,
+            help="KSE sparse page size in tokens. Used by page-granularity policies such as 'quest'.",
+        )
+        parser.add_argument(
+            "--kse-min-seq-len",
+            type=int,
+            default=ServerArgs.kse_min_seq_len,
+            help="Minimum sequence length (tokens) before KSE applies sparse attention.",
+        )
+        parser.add_argument(
+            "--kse-start-layer",
+            type=int,
+            default=ServerArgs.kse_start_layer,
+            help="First transformer layer index (inclusive) on which KSE is applied.",
+        )
+        parser.add_argument(
+            "--kse-end-layer",
+            type=int,
+            default=ServerArgs.kse_end_layer,
+            help="Last transformer layer index (exclusive) on which KSE is applied. -1 means all layers.",
+        )
+        parser.add_argument(
+            "--kse-token-budget-ratio",
+            type=float,
+            default=ServerArgs.kse_token_budget_ratio,
+            help="(Quest) Fraction of KV pages to retain per layer. E.g. 0.3 keeps 30%% of pages.",
+        )
+        parser.add_argument(
+            "--kse-num-recent-pages",
+            type=int,
+            default=ServerArgs.kse_num_recent_pages,
+            help="(Quest) Number of most-recent pages always included regardless of score.",
+        )
+        parser.add_argument(
+            "--kse-num-sink-tokens",
+            type=int,
+            default=ServerArgs.kse_num_sink_tokens,
+            help="(StreamingLLM) Number of initial 'sink' tokens to retain permanently.",
+        )
+        parser.add_argument(
+            "--kse-window-size",
+            type=int,
+            default=ServerArgs.kse_window_size,
+            help="(StreamingLLM) Sliding window size: number of most-recent tokens to retain.",
+        )
+        parser.add_argument(
+            "--kse-cg-score-interval",
+            type=int,
+            default=ServerArgs.kse_cg_score_interval,
+            help="(Quest) Re-score pages every N CUDA graph steps. 1 = every step (default). Higher values skip scoring on intermediate steps and reuse cached page selections.",
+        )
+        parser.add_argument(
+            "--kse-obs-window",
+            type=int,
+            default=ServerArgs.kse_obs_window,
+            help="(ChunkKV) Number of observation query tokens from the end of prefill used for chunk scoring. Default: 32.",
+        )
+        parser.add_argument(
+            "--kse-retention",
+            type=str,
+            default=ServerArgs.kse_retention,
+            choices=["mask", "evict", "swap"],
+            help="Override the policy's default RetentionPolicy for non-selected KV entries. "
+            "mask: keep in GPU, skip in attention. evict: free GPU permanently. "
+            "swap: offload to CPU, reload on demand. Default: use policy's built-in default.",
+        )
+        parser.add_argument(
+            "--kse-dense-layers",
+            type=int,
+            default=ServerArgs.kse_dense_layers,
+            help="Number of initial KSE layers that use full budget (1.0). Remaining layers use kse-token-budget-ratio. Default: 0.",
+        )
         # Offloading
         parser.add_argument(
             "--cpu-offload-gb",
