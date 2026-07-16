@@ -1,0 +1,826 @@
+"""Central coordinator for the KVCache Sparsity Engine."""
+
+from __future__ import annotations
+
+import logging
+from typing import TYPE_CHECKING, Any, Optional
+
+import torch
+
+from sglang.srt.layers.kse.base_adapter import MetadataAdapter
+from sglang.srt.layers.kse.base_policy import SparsityPolicy
+from sglang.srt.layers.kse.config import KSEConfig
+from sglang.srt.layers.kse.types import (
+    Frequency,
+    Granularity,
+    RetentionPolicy,
+    SelectionResult,
+)
+
+try:
+    from sglang.srt.layers.attention.utils import quest_csr_fill_triton
+except ImportError:
+    quest_csr_fill_triton = None
+
+
+
+if TYPE_CHECKING:
+    from sglang.srt.mem_cache.memory_pool import KVCache, ReqToTokenPool
+    from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+
+logger = logging.getLogger(__name__)
+
+_BACKEND_GRANULARITY = {
+    "flashinfer": Granularity.TOKEN,
+    "triton": Granularity.TOKEN,
+    "flashattention": Granularity.PAGE,
+}
+
+_BACKEND_PAGE_SIZE = {
+    "flashattention": 256,
+}
+
+
+def _get_backend_granularity(backend_name: str) -> Granularity:
+    return _BACKEND_GRANULARITY.get(backend_name, Granularity.TOKEN)
+
+
+def _get_backend_page_size(backend_name: str) -> int:
+    return _BACKEND_PAGE_SIZE.get(backend_name, 1)
+
+
+class KSEController:
+    """Orchestrates sparsity policy, metadata adapter, and selection.
+
+    KSE operates purely via **metadata rewriting** — it never physically
+    modifies the KV cache or the allocator.  The ``select()`` mask produced
+    each step determines which KV entries the attention kernel sees.
+
+    Physical eviction (compacting ``req_to_token`` and calling
+    ``allocator.free()``) is intentionally **not** performed here because
+    the scheduler's ``Req.kv_committed_len`` bookkeeping is not accessible
+    from the model-runner side.  Freeing slots without updating
+    ``kv_committed_len`` causes double-frees when the request finishes.
+
+    Integration points (4 call-sites in sglang):
+        1. After extend forward in ``ModelRunner._forward_raw``
+           → ``controller.after_prefill()``
+        2. Start of ``ModelRunner.forward_decode()``
+           → ``controller.before_forward()``
+        3. ``AttentionBackend.forward()`` before decode kernel
+           → ``controller.before_attention()``
+        4. ``AttentionBackend.forward()`` after decode kernel
+           → ``controller.after_attention()``
+    """
+
+    def __init__(
+        self,
+        policy: SparsityPolicy,
+        adapter: MetadataAdapter,
+        req_to_token_pool: ReqToTokenPool,
+        token_to_kv_pool: KVCache,
+        config: KSEConfig,
+    ):
+        self.policy = policy
+        self.adapter = adapter
+        self.req_to_token_pool = req_to_token_pool
+        self.token_to_kv_pool = token_to_kv_pool
+        self.config = config
+
+        self._validate_granularity_compatibility(
+            policy, config.backend_name, config
+        )
+        self._validate_partial_layer_eviction(policy, config, token_to_kv_pool)
+
+        self._cached_result: Optional[SelectionResult] = None
+        self._cached_step: int = -1
+        self._metadata_saved: bool = False
+
+        # Phase 2: Query caching for PER_LAYER batch pre-computation
+        self._cached_queries: dict = {}
+        self._has_cached_queries: bool = False
+        self._precomputed_results: dict = {}
+        self._precomputed_metadata: dict = {}
+        self._step_precomputed: bool = False
+        self._batch_layer_ids: list = []
+        self._end_layer: int = -1
+
+        # P1: Score-caching — skip page re-scoring for N CG steps
+        self._cg_score_interval: int = config.policy_kwargs.get(
+            "cg_score_interval", 1
+        )
+        self._cg_step_counter: int = 0
+        self._cached_cg_selections: Optional[dict] = None
+        self._cached_cg_stacked: Optional[tuple] = None
+        self._cg_page_diff_sum: float = 0.0
+        self._cg_page_diff_count: int = 0
+
+        # Quest fusion: precomputed CG bounds
+        self._max_pages_cg: int = 0
+        self._max_budget_cg: int = 0
+        self._cg_bounds_initialized: bool = False
+        self._cached_queries_gqa: Optional[torch.Tensor] = None
+
+        self._log_memory_estimate()
+
+    def _log_memory_estimate(self):
+        """Log estimated GPU memory usage for KSE buffers."""
+        page_size = self.config.page_size
+        budget_ratio = self.config.policy_kwargs.get("token_budget_ratio", 0.3)
+        retention = self.policy.retention_policy()
+
+        max_context_len = self.req_to_token_pool.max_context_len
+        num_layers = self.token_to_kv_pool.layer_num
+        assumed_max_bs = 16
+        num_recent = self.config.policy_kwargs.get("num_recent_pages", 4)
+        max_pages = max_context_len // page_size
+        max_sparse = min(
+            (int(budget_ratio * max_pages) + num_recent + 1) * page_size,
+            max_context_len,
+        )
+        per_layer_size = assumed_max_bs * max_sparse
+        total_bytes = per_layer_size * num_layers * 8
+        total_mb = total_bytes / 1024 / 1024
+
+        logger.info(
+            "KSE CG buffer estimate (approx): ~%.0f MB "
+            "(num_layers=%d × max_sparse_tokens=%d × max_bs=%d × 8B), "
+            "retention=%s. Exact size logged at CUDA Graph capture.",
+            total_mb, num_layers, max_sparse, assumed_max_bs, retention.value,
+        )
+
+    # ---- Hook: request lifecycle ----------------------------------------
+
+    def on_request_begin(self, req) -> None:
+        self.policy.on_request_begin(req)
+
+    def on_request_end(self, req) -> None:
+        self.policy.on_request_end(req)
+        self._has_cached_queries = False
+        self._cached_queries.clear()
+        self._cached_cg_selections = None
+        self._cached_cg_stacked = None
+        self._cg_step_counter = 0
+
+    # ---- Hook: after prefill --------------------------------------------
+
+    def after_prefill(self, forward_batch: ForwardBatch) -> None:
+        """Build representations after prefill (e.g. bounding boxes for Quest)."""
+        end_layer = (
+            self.config.end_layer
+            if self.config.end_layer > 0
+            else self.token_to_kv_pool.layer_num
+        )
+        for layer_id in range(self.config.start_layer, end_layer):
+            k_buf = self.token_to_kv_pool.get_key_buffer(layer_id)
+            v_buf = self.token_to_kv_pool.get_value_buffer(layer_id)
+            self.policy.on_prefill_complete(
+                layer_id,
+                forward_batch.req_pool_indices,
+                forward_batch.seq_lens,
+                k_buf,
+                v_buf,
+                forward_batch,
+            )
+
+        if self.policy.frequency() == Frequency.PER_REQUEST:
+            self._cached_result = self.policy.select(
+                query=None,
+                layer_id=-1,
+                req_pool_indices=forward_batch.req_pool_indices,
+                seq_lens=forward_batch.seq_lens,
+                forward_batch=forward_batch,
+            )
+
+    def get_page_diff_stats(self) -> tuple:
+        """Return (avg_page_diff_ratio, count) for score-caching diagnostics."""
+        if self._cg_page_diff_count == 0:
+            return 0.0, 0
+        return (
+            self._cg_page_diff_sum / self._cg_page_diff_count,
+            self._cg_page_diff_count,
+        )
+
+    def has_cached_queries_for_cg(self) -> bool:
+        """Return True if cached queries are available for CG replay."""
+        if getattr(self.policy, "supports_cuda_graph", True) is False:
+            return False
+        if self.policy.frequency() != Frequency.PER_LAYER:
+            return True
+        return self._has_cached_queries and bool(self._cached_queries)
+
+    def needs_query_refresh(self) -> bool:
+        """Return True when Quest needs a non-CG step to refresh cached queries."""
+        if self.policy.frequency() != Frequency.PER_LAYER:
+            return False
+        if not self._has_cached_queries:
+            return False
+        return self._cg_step_counter % self._cg_score_interval == 0
+
+    # ---- Hook: before decode forward ------------------------------------
+
+    def _init_layer_ids(self):
+        """Initialize layer ID list (called lazily or at CG init time)."""
+        if self._end_layer < 0:
+            self._end_layer = (
+                self.config.end_layer
+                if self.config.end_layer > 0
+                else self.token_to_kv_pool.layer_num
+            )
+            self._batch_layer_ids = list(
+                range(self.config.start_layer, self._end_layer)
+            )
+
+    def _init_cg_bounds(self, max_context_len: int) -> None:
+        """Precompute CG-time bounds to eliminate .item() syncs."""
+        if self._cg_bounds_initialized:
+            return
+        page_size = self.config.page_size
+        budget_ratio = self.config.policy_kwargs.get("token_budget_ratio", 0.3)
+        num_recent = self.config.policy_kwargs.get("num_recent_pages", 4)
+        self._max_pages_cg = (max_context_len + page_size - 1) // page_size
+        max_ratio = max(budget_ratio, 1.0 if self.config.dense_layers > 0 else budget_ratio)
+        budget = min(
+            int(self._max_pages_cg * max_ratio) + 1,
+            self._max_pages_cg,
+        )
+        self._max_budget_cg = budget + num_recent
+        self._cg_bounds_initialized = True
+
+    def before_forward(self, forward_batch: ForwardBatch) -> None:
+        """Reset per-step caches at the start of each decode step."""
+        if self.policy.frequency() == Frequency.PER_STEP:
+            self._cached_result = None
+        self._metadata_saved = False
+        self._step_precomputed = False
+        self._precomputed_results.clear()
+        self._precomputed_metadata.clear()
+
+        self._init_layer_ids()
+
+        if self._has_cached_queries and self._cached_queries:
+            first_cached = next(iter(self._cached_queries.values()))
+            if first_cached.shape[0] != forward_batch.seq_lens.shape[0]:
+                self._has_cached_queries = False
+                self._cached_queries.clear()
+                self._cached_cg_selections = None
+                self._cached_cg_stacked = None
+                self._cg_step_counter = 0
+
+    # ---- Hook: before each layer's attention ----------------------------
+
+    def before_attention(
+        self,
+        query: torch.Tensor,
+        layer_id: int,
+        forward_batch: ForwardBatch,
+        forward_metadata: Any,
+    ) -> Any:
+        """Rewrite metadata for sparse attention; return (possibly modified) metadata."""
+        if not self._should_apply(layer_id, forward_batch):
+            if self._metadata_saved:
+                self.adapter.restore_dense_metadata(forward_metadata)
+            return forward_metadata
+
+        if not self._metadata_saved:
+            self.adapter.save_dense_metadata(forward_metadata)
+            self._metadata_saved = True
+
+        # Cache current query for next step's batch pre-computation
+        self._cached_queries[layer_id] = query.detach()
+
+        # PER_LAYER batch mode: compute all layers at once on first call
+        if (
+            self.policy.frequency() == Frequency.PER_LAYER
+            and self._has_cached_queries
+            and hasattr(self.policy, "select_all_layers")
+        ):
+            if not self._step_precomputed:
+                self._batch_precompute(forward_batch, forward_metadata)
+            if layer_id in self._precomputed_kv:
+                kv_indptr, kv_indices = self._precomputed_kv[layer_id]
+                forward_metadata.kv_indptr = kv_indptr
+                forward_metadata.kv_indices = kv_indices
+                return forward_metadata
+
+        result = self._get_selection(query, layer_id, forward_batch)
+        return self.adapter.apply(result, forward_metadata, forward_batch, layer_id)
+
+    # ---- Hook: after each layer's attention -----------------------------
+
+    def after_attention(
+        self,
+        layer_id: int,
+        forward_batch: ForwardBatch,
+    ) -> None:
+        """Incrementally update policy state after attention."""
+        if not forward_batch.forward_mode.is_decode():
+            return
+
+        # Batch mode: defer bounding box updates to last layer
+        if (
+            self._step_precomputed
+            and hasattr(self.policy, "on_all_layers_complete")
+        ):
+            if layer_id == self._batch_layer_ids[-1]:
+                self.policy.on_all_layers_complete(
+                    self._batch_layer_ids,
+                    forward_batch.req_pool_indices,
+                    forward_batch.seq_lens,
+                    forward_batch,
+                    self.token_to_kv_pool,
+                )
+                self._has_cached_queries = True
+                self._cg_step_counter += 1
+                self._cached_cg_stacked = None
+            return
+
+        # Per-layer mode (fallback for first step or non-Quest)
+        k_buf = self.token_to_kv_pool.get_key_buffer(layer_id)
+        v_buf = self.token_to_kv_pool.get_value_buffer(layer_id)
+        self.policy.on_attention_complete(
+            layer_id,
+            forward_batch.req_pool_indices,
+            forward_batch.seq_lens,
+            k_buf,
+            v_buf,
+            forward_batch,
+        )
+
+        # Mark queries as available after first full pass through all layers
+        if (
+            self.policy.frequency() == Frequency.PER_LAYER
+            and layer_id == self._batch_layer_ids[-1]
+            and len(self._cached_queries) == len(self._batch_layer_ids)
+        ):
+            self._has_cached_queries = True
+            self._cg_step_counter += 1
+            self._cached_cg_stacked = None
+
+    # ---- batch pre-computation -------------------------------------------
+
+    def _batch_precompute(
+        self,
+        forward_batch: ForwardBatch,
+        forward_metadata: Any,
+    ) -> None:
+        """Batch-compute page selections and CSR indices for all layers."""
+        results = self.policy.select_all_layers(
+            self._cached_queries,
+            self._batch_layer_ids,
+            forward_batch.req_pool_indices,
+            forward_batch.seq_lens,
+            forward_batch,
+        )
+        self._precomputed_results = results
+
+        if hasattr(self.adapter, "apply_all_layers"):
+            self._precomputed_kv = self.adapter.apply_all_layers(
+                results, forward_batch, self._batch_layer_ids
+            )
+        elif hasattr(self.adapter, "_dense_kv_indptr"):
+            self._precomputed_kv = {}
+            dense_indptr = self.adapter._dense_kv_indptr
+            dense_indices = self.adapter._dense_kv_indices
+            for layer_id in self._batch_layer_ids:
+                result = results[layer_id]
+                forward_metadata.kv_indptr = dense_indptr
+                forward_metadata.kv_indices = dense_indices
+                self.adapter.apply(
+                    result, forward_metadata, forward_batch, layer_id
+                )
+                self._precomputed_kv[layer_id] = (
+                    forward_metadata.kv_indptr,
+                    forward_metadata.kv_indices,
+                )
+            self.adapter.restore_dense_metadata(forward_metadata)
+        else:
+            self._precomputed_kv = {}
+        self._step_precomputed = True
+
+    # ---- CUDA graph support --------------------------------------------
+
+    def _build_stacked_queries_gqa(self, actual_bs: int) -> torch.Tensor:
+        """Build contiguous [L, bs, H_kv, D] query tensor with GQA averaging."""
+        layer_ids = self._batch_layer_ids
+        stacked = torch.stack([self._cached_queries[lid][:actual_bs] for lid in layer_ids])
+        num_q_heads = stacked.shape[2]
+        first_lid = layer_ids[0]
+        if first_lid in self.policy._page_k_min:
+            num_kv_heads = self.policy._page_k_min[first_lid].shape[-2]
+        else:
+            num_kv_heads = num_q_heads
+        if num_q_heads != num_kv_heads:
+            heads_per_group = num_q_heads // num_kv_heads
+            L, bs = stacked.shape[0], stacked.shape[1]
+            head_dim = stacked.shape[3]
+            stacked = stacked.view(
+                L, bs, num_kv_heads, heads_per_group, head_dim
+            ).mean(dim=3)
+        return stacked
+
+    def prepare_cuda_graph_replay(
+        self,
+        forward_batch: ForwardBatch,
+        attn_backend: Any,
+        bs: int,
+    ) -> None:
+        """Fill per-layer Quest buffers for CUDA graph replay.
+
+        ``bs`` is the CG (padded) batch size, which may be larger than the
+        actual number of requests in ``forward_batch``.  Dense indices in
+        ``attn_backend.kv_indptr`` (Triton/FlashInfer) or
+        ``metadata.page_table`` (fa3) have already been set by
+        ``init_forward_metadata_replay_cuda_graph`` using padded seq_lens,
+        so they are valid for the full ``bs`` range.
+        """
+        self._init_layer_ids()
+
+        full_indptr = attn_backend.kv_indptr
+        full_indices = attn_backend.cuda_graph_kv_indices
+
+        if not self._has_cached_queries or not self._cached_queries:
+            self._fill_full_attention_bufs(attn_backend, full_indptr, full_indices, bs)
+            return
+
+        first_q = next(iter(self._cached_queries.values()))
+        actual_bs = first_q.shape[0]
+        actual_bs = min(actual_bs, forward_batch.batch_size, bs)
+
+        use_fused = (
+            quest_csr_fill_triton is not None
+            and hasattr(attn_backend, "quest_kv_indptr_flat")
+            and hasattr(self.policy, "select_all_layers_cg")
+            and self.policy._page_k_min_all is not None
+        )
+
+        if use_fused:
+            self._prepare_cg_fused(
+                forward_batch, attn_backend, bs, actual_bs,
+                full_indptr, full_indices,
+            )
+        else:
+            self._prepare_cg_legacy(
+                forward_batch, attn_backend, bs, actual_bs,
+                full_indptr, full_indices,
+            )
+
+    def _prepare_cg_fused(
+        self,
+        forward_batch: ForwardBatch,
+        attn_backend: Any,
+        bs: int,
+        actual_bs: int,
+        full_indptr: torch.Tensor,
+        full_indices: torch.Tensor,
+    ) -> None:
+        """Fused CG path: contiguous storage + Triton CSR fill kernel."""
+        self._init_cg_bounds(attn_backend.max_context_len)
+
+        is_scoring_step = (
+            self._cg_score_interval <= 1
+            or self._cached_cg_stacked is None
+            or self._cg_step_counter % self._cg_score_interval == 0
+        )
+
+        if is_scoring_step:
+            stacked_q = self._build_stacked_queries_gqa(actual_bs)
+            all_indices, all_valid_lengths, sparse_mask = (
+                self.policy.select_all_layers_cg(
+                    stacked_q,
+                    self._batch_layer_ids,
+                    forward_batch.req_pool_indices[:actual_bs],
+                    forward_batch.seq_lens[:actual_bs],
+                    forward_batch,
+                    max_pages_hint=self._max_pages_cg,
+                    max_budget_hint=self._max_budget_cg,
+                )
+            )
+            self._cached_cg_stacked = (all_indices, all_valid_lengths, sparse_mask)
+        else:
+            all_indices, all_valid_lengths, sparse_mask = self._cached_cg_stacked
+
+        self._cg_step_counter += 1
+
+        if not sparse_mask.any():
+            self._fill_full_attention_bufs(attn_backend, full_indptr, full_indices, bs)
+            return
+
+        # Extend sparse_mask to full bs (padded items → dense fallback)
+        if actual_bs < bs:
+            full_sparse_mask = torch.zeros(bs, dtype=torch.bool, device=sparse_mask.device)
+            full_sparse_mask[:actual_bs] = sparse_mask
+        else:
+            full_sparse_mask = sparse_mask
+
+        num_layers = len(self._batch_layer_ids)
+
+        # Launch Triton kernel: all layers in parallel
+        quest_csr_fill_triton[(num_layers,)](
+            all_indices,
+            all_valid_lengths,
+            full_sparse_mask,
+            forward_batch.req_to_token_pool.req_to_token,
+            forward_batch.req_pool_indices,
+            forward_batch.seq_lens,
+            attn_backend.quest_kv_indptr_flat,
+            attn_backend.quest_kv_indices_flat,
+            full_indptr,
+            full_indices,
+            req_to_token_stride=forward_batch.req_to_token_pool.req_to_token.stride(0),
+            sel_stride_0=all_indices.stride(0),
+            sel_stride_1=all_indices.stride(1),
+            vl_stride=all_valid_lengths.stride(0),
+            indptr_stride=attn_backend.quest_kv_indptr_flat.stride(0),
+            indices_stride=attn_backend.quest_kv_indices_flat.stride(0),
+            num_reqs=bs,
+            page_size=self.config.page_size,
+        )
+
+        # get_num_kv_splits per layer (small, keep in Python)
+        for lid_idx in range(num_layers):
+            filled_lens = (
+                attn_backend.quest_kv_indptr_bufs[lid_idx][1 : bs + 1]
+                - attn_backend.quest_kv_indptr_bufs[lid_idx][:bs]
+            )
+            attn_backend.get_num_kv_splits(
+                attn_backend.quest_num_kv_splits_bufs[lid_idx][:bs],
+                filled_lens,
+            )
+
+        self._step_precomputed = True
+
+    def _prepare_cg_legacy(
+        self,
+        forward_batch: ForwardBatch,
+        attn_backend: Any,
+        bs: int,
+        actual_bs: int,
+        full_indptr: torch.Tensor,
+        full_indices: torch.Tensor,
+    ) -> None:
+        """Legacy CG path: dict-based storage + Python loops."""
+        is_scoring_step = (
+            self._cg_score_interval <= 1
+            or self._cached_cg_selections is None
+            or self._cg_step_counter % self._cg_score_interval == 0
+        )
+
+        self.adapter.save_dense_metadata(attn_backend.forward_metadata)
+
+        if is_scoring_step:
+            results = self.policy.select_all_layers(
+                self._cached_queries,
+                self._batch_layer_ids,
+                forward_batch.req_pool_indices[:actual_bs],
+                forward_batch.seq_lens[:actual_bs],
+                forward_batch,
+            )
+
+            if self._cached_cg_selections is not None:
+                self._measure_page_diff(results)
+
+            self._cached_cg_selections = results
+        else:
+            results = self._cached_cg_selections
+
+        self._cg_step_counter += 1
+
+        first_result = results[self._batch_layer_ids[0]]
+        if not first_result.sparse_mask.any():
+            self._fill_full_attention_bufs(attn_backend, full_indptr, full_indices, bs)
+            return
+
+        kv_results = self.adapter.apply_all_layers(
+            results, forward_batch, self._batch_layer_ids
+        )
+
+        self._fill_sparse_bufs(
+            attn_backend, kv_results, full_indptr, full_indices, bs, actual_bs
+        )
+
+        self._step_precomputed = True
+
+    def _fill_full_attention_bufs(
+        self,
+        attn_backend: Any,
+        full_indptr: torch.Tensor,
+        full_indices: torch.Tensor,
+        bs: int,
+    ) -> None:
+        """Fill all per-layer CG buffers with full-attention indices (dense fallback)."""
+        total = int(full_indptr[bs].item())
+        # Compute num_kv_splits from the dense indptr (valid for full bs)
+        dense_lens = full_indptr[1 : bs + 1] - full_indptr[:bs]
+        for lid_idx in range(len(self._batch_layer_ids)):
+            buf_indptr = attn_backend.quest_kv_indptr_bufs[lid_idx]
+            buf_indices = attn_backend.quest_kv_indices_bufs[lid_idx]
+            buf_indptr[: bs + 1] = full_indptr[: bs + 1]
+            safe = min(total, buf_indices.shape[0])
+            buf_indices[:safe] = full_indices[:safe]
+            attn_backend.get_num_kv_splits(
+                attn_backend.quest_num_kv_splits_bufs[lid_idx][:bs],
+                dense_lens,
+            )
+        self._step_precomputed = True
+
+    def _fill_sparse_bufs(
+        self,
+        attn_backend: Any,
+        kv_results: dict,
+        full_indptr: torch.Tensor,
+        full_indices: torch.Tensor,
+        bs: int,
+        actual_bs: int,
+    ) -> None:
+        """Fill per-layer CG buffers from sparse kv_results."""
+        for lid_idx, lid in enumerate(self._batch_layer_ids):
+            buf_indptr = attn_backend.quest_kv_indptr_bufs[lid_idx]
+            buf_indices = attn_backend.quest_kv_indices_bufs[lid_idx]
+
+            if lid in kv_results:
+                indptr, indices = kv_results[lid]
+                n = min(actual_bs + 1, indptr.shape[0])
+                buf_indptr[:n] = indptr[:n]
+                total_sparse = int(buf_indptr[actual_bs].item()) if actual_bs < n else 0
+                safe = min(total_sparse, buf_indices.shape[0])
+                if safe > 0:
+                    buf_indices[:safe] = indices[:safe]
+
+            if actual_bs < bs:
+                buf_indptr[actual_bs + 1 : bs + 1] = full_indptr[actual_bs + 1 : bs + 1]
+                pad_start = int(buf_indptr[actual_bs].item())
+                pad_end = int(full_indptr[bs].item())
+                pad_len = pad_end - pad_start
+                if pad_len > 0:
+                    safe_pad = min(pad_len, buf_indices.shape[0] - pad_start)
+                    if safe_pad > 0:
+                        full_pad_start = int(full_indptr[actual_bs].item())
+                        buf_indices[pad_start : pad_start + safe_pad] = (
+                            full_indices[full_pad_start : full_pad_start + safe_pad]
+                        )
+
+            filled_lens = buf_indptr[1 : bs + 1] - buf_indptr[:bs]
+            attn_backend.get_num_kv_splits(
+                attn_backend.quest_num_kv_splits_bufs[lid_idx][:bs],
+                filled_lens,
+            )
+
+    def _measure_page_diff(self, fresh_results: dict) -> None:
+        """Compare fresh page selection to cached selection for diff tracking."""
+        cached = self._cached_cg_selections
+        if cached is None:
+            return
+        total_diff = 0
+        total_pages = 0
+        for lid in self._batch_layer_ids:
+            if lid not in fresh_results or lid not in cached:
+                continue
+            fresh_sel = fresh_results[lid].selected_indices
+            cached_sel = cached[lid].selected_indices
+            fresh_vlen = fresh_results[lid].valid_lengths
+            cached_vlen = cached[lid].valid_lengths
+            bs = min(fresh_sel.shape[0], cached_sel.shape[0])
+            for i in range(bs):
+                fv = int(fresh_vlen[i].item())
+                cv = int(cached_vlen[i].item())
+                if fv == 0 and cv == 0:
+                    continue
+                fresh_set = set(fresh_sel[i, :fv].tolist())
+                cached_set = set(cached_sel[i, :cv].tolist())
+                diff = len(fresh_set.symmetric_difference(cached_set))
+                total_diff += diff
+                total_pages += max(len(fresh_set), len(cached_set))
+        if total_pages > 0:
+            ratio = total_diff / total_pages
+            self._cg_page_diff_sum += ratio
+            self._cg_page_diff_count += 1
+            if self._cg_page_diff_count % 50 == 0:
+                avg = self._cg_page_diff_sum / self._cg_page_diff_count
+                logger.info(
+                    "KSE score-cache page diff: avg=%.4f over %d scoring steps",
+                    avg,
+                    self._cg_page_diff_count,
+                )
+
+
+    def prepare_uniform_cuda_graph_replay(
+        self,
+        forward_batch: ForwardBatch,
+        attn_backend: Any,
+        bs: int,
+    ) -> None:
+        """CG replay for uniform policies (ChunkKV, StreamingLLM)."""
+        pass
+
+    def after_cuda_graph_forward(self, forward_batch: ForwardBatch) -> None:
+        """Update bounding boxes after CUDA graph forward pass."""
+        if hasattr(self.policy, "on_all_layers_complete"):
+            self.policy.on_all_layers_complete(
+                self._batch_layer_ids,
+                forward_batch.req_pool_indices,
+                forward_batch.seq_lens,
+                forward_batch,
+                self.token_to_kv_pool,
+            )
+        self._has_cached_queries = True
+
+    # ---- internal -------------------------------------------------------
+
+    def _get_selection(
+        self,
+        query: Optional[torch.Tensor],
+        layer_id: int,
+        forward_batch: ForwardBatch,
+    ) -> SelectionResult:
+        freq = self.policy.frequency()
+        if freq == Frequency.PER_REQUEST:
+            assert self._cached_result is not None
+            return self._cached_result
+        if freq == Frequency.PER_STEP:
+            if self._cached_result is None:
+                self._cached_result = self.policy.select(
+                    query=query,
+                    layer_id=layer_id,
+                    req_pool_indices=forward_batch.req_pool_indices,
+                    seq_lens=forward_batch.seq_lens,
+                    forward_batch=forward_batch,
+                )
+            return self._cached_result
+        # PER_LAYER — always recompute
+        return self.policy.select(
+            query=query,
+            layer_id=layer_id,
+            req_pool_indices=forward_batch.req_pool_indices,
+            seq_lens=forward_batch.seq_lens,
+            forward_batch=forward_batch,
+        )
+
+    def _should_apply(self, layer_id: int, forward_batch: ForwardBatch) -> bool:
+        if not forward_batch.forward_mode.is_decode():
+            return False
+        end_layer = (
+            self.config.end_layer
+            if self.config.end_layer > 0
+            else self.token_to_kv_pool.layer_num
+        )
+        if layer_id < self.config.start_layer or layer_id >= end_layer:
+            return False
+        return True
+
+    # ---- validation -----------------------------------------------------
+
+    def _validate_partial_layer_eviction(
+        self,
+        policy: SparsityPolicy,
+        config: KSEConfig,
+        token_to_kv_pool: Any,
+    ) -> None:
+        retention = policy.retention_policy()
+        if retention == RetentionPolicy.MASK:
+            return
+        end_layer = config.end_layer if config.end_layer > 0 else token_to_kv_pool.layer_num
+        if config.start_layer != 0 or end_layer != token_to_kv_pool.layer_num:
+            raise ValueError(
+                "Physical eviction (EVICT) requires "
+                "KSE on all layers (start_layer=0, end_layer=-1). "
+                "Partial-layer KSE only supports MASK retention. "
+                "Reason: token_to_kv_pool allocates per-token slots shared "
+                "across all layers; freeing a slot releases KV for non-KSE "
+                "layers too, causing silent corruption."
+            )
+
+    def _validate_granularity_compatibility(
+        self,
+        policy: SparsityPolicy,
+        backend_name: str,
+        config: KSEConfig,
+    ) -> None:
+        backend_gran = _get_backend_granularity(backend_name)
+        policy_gran = policy.granularity()
+
+        if (
+            policy_gran == Granularity.TOKEN
+            and backend_gran == Granularity.PAGE
+        ):
+            raise ValueError(
+                f"Token-granularity sparse policy '{config.policy_name}' is "
+                f"incompatible with page-granularity backend '{backend_name}'. "
+                f"Use a token-granularity backend (FlashInfer, Triton) instead."
+            )
+
+        if (
+            policy_gran == Granularity.PAGE
+            and backend_gran == Granularity.PAGE
+        ):
+            backend_ps = config.backend_page_size
+            if config.page_size < backend_ps:
+                raise ValueError(
+                    f"Sparse page_size ({config.page_size}) < backend "
+                    f"page_size ({backend_ps}). Must be >= and an integer multiple."
+                )
+            if config.page_size % backend_ps != 0:
+                raise ValueError(
+                    f"Sparse page_size ({config.page_size}) is not an integer "
+                    f"multiple of backend page_size ({backend_ps})."
+                )
