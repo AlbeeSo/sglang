@@ -128,6 +128,9 @@ class KSEController:
         self._cg_bounds_initialized: bool = False
         self._cached_queries_gqa: Optional[torch.Tensor] = None
 
+        # Q_obs capture for policies that need extend queries (e.g. ChunkKV)
+        self._capture_q_obs: bool = hasattr(policy, "capture_extend_query")
+
         self._log_memory_estimate()
 
     def _log_memory_estimate(self):
@@ -135,6 +138,14 @@ class KSEController:
         page_size = self.config.page_size
         budget_ratio = self.config.policy_kwargs.get("token_budget_ratio", 0.3)
         retention = self.policy.retention_policy()
+
+        if self.config.policy_name in ("chunkkv", "streaming_llm"):
+            logger.info(
+                "KSE memory estimate: %s with budget_ratio=%.2f, page_size=%d, "
+                "retention=%s. CG buffer minimal (selection is fixed after prefill).",
+                self.config.policy_name, budget_ratio, page_size, retention.value,
+            )
+            return
 
         max_context_len = self.req_to_token_pool.max_context_len
         num_layers = self.token_to_kv_pool.layer_num
@@ -207,6 +218,12 @@ class KSEController:
             self._cg_page_diff_sum / self._cg_page_diff_count,
             self._cg_page_diff_count,
         )
+
+    def capture_extend_query(
+        self, layer_id: int, q: torch.Tensor, forward_batch: "ForwardBatch"
+    ) -> None:
+        """Delegate Q_obs capture to the policy (called from extend path)."""
+        self.policy.capture_extend_query(layer_id, q, forward_batch)
 
     def has_cached_queries_for_cg(self) -> bool:
         """Return True if cached queries are available for CG replay."""
@@ -1068,6 +1085,10 @@ class KSEController:
             return self._prepare_uniform_cg_flashinfer(
                 forward_batch, attn_backend, bs
             )
+        if self.config.policy_name == "chunkkv":
+            return self._prepare_chunkkv_cg_triton(
+                forward_batch, attn_backend, bs
+            )
 
     def _prepare_uniform_cg_flashinfer(
         self,
@@ -1275,6 +1296,75 @@ class KSEController:
             other_indices[:safe] = buf_indices[:safe]
 
 
+
+    def _prepare_chunkkv_cg_triton(
+        self,
+        forward_batch: ForwardBatch,
+        attn_backend: Any,
+        bs: int,
+    ) -> None:
+        """Fill shared KSE CG buffers for ChunkKV on Triton (same indices all layers)."""
+        actual_bs = min(bs, forward_batch.batch_size)
+        page_size = self.config.page_size
+
+        result = self.policy.select(
+            query=None,
+            layer_id=-1,
+            req_pool_indices=forward_batch.req_pool_indices[:actual_bs],
+            seq_lens=forward_batch.seq_lens[:actual_bs],
+            forward_batch=forward_batch,
+        )
+
+        req_to_token = self.req_to_token_pool.req_to_token
+        kse_indptr = attn_backend.kse_kv_indptr
+        kse_indices = attn_backend.cuda_graph_kse_kv_indices
+        kse_splits = attn_backend.cuda_graph_kse_num_kv_splits
+        offsets_range = torch.arange(page_size, device=self.policy.device)
+
+        kse_indptr[0] = 0
+        offset = 0
+
+        for i in range(actual_bs):
+            req_idx = forward_batch.req_pool_indices[i]
+            sl = int(forward_batch.seq_lens[i].item())
+
+            if not result.sparse_mask[i]:
+                count = sl
+                kse_indices[offset : offset + count] = req_to_token[
+                    req_idx, :count
+                ].to(torch.int64)
+            else:
+                n_pages = int(result.valid_lengths[i].item())
+                pages = result.selected_indices[i, :n_pages].long()
+                positions = (
+                    pages.unsqueeze(1) * page_size + offsets_range
+                ).reshape(-1)
+                valid = positions < sl
+                valid_pos = positions[valid]
+                count = valid_pos.shape[0]
+                kse_indices[offset : offset + count] = req_to_token[
+                    req_idx, valid_pos
+                ].to(torch.int64)
+
+            kse_indptr[i + 1] = offset + count
+            offset += count
+
+        dense_indptr = attn_backend.kv_indptr
+        dense_indices = attn_backend.cuda_graph_kv_indices
+        for i in range(actual_bs, bs):
+            d_start = int(dense_indptr[i].item())
+            d_end = int(dense_indptr[i + 1].item())
+            count = d_end - d_start
+            safe = min(count, kse_indices.shape[0] - offset)
+            if safe > 0:
+                kse_indices[offset : offset + safe] = dense_indices[
+                    d_start : d_start + safe
+                ]
+            kse_indptr[i + 1] = offset + max(safe, 0)
+            offset += max(safe, 0)
+
+        sparse_lens = kse_indptr[1 : bs + 1] - kse_indptr[:bs]
+        attn_backend.get_num_kv_splits(kse_splits[:bs], sparse_lens)
 
     def _prepare_uniform_cg_fa3(
         self,

@@ -14,6 +14,14 @@ if TYPE_CHECKING:
     from sglang.srt.speculative.spec_info import SpecInput
 
 
+@torch.compiler.disable
+def _maybe_capture_q_obs(forward_batch, layer_id, q):
+    """Capture Q_obs for ChunkKV scoring, outside torch.compile scope."""
+    kse = getattr(forward_batch, "kse_controller", None)
+    if kse is not None and getattr(kse, "_capture_q_obs", False):
+        kse.capture_extend_query(layer_id, q, forward_batch)
+
+
 class AttentionBackend(ABC):
     """The base class of attention backends"""
 
@@ -124,6 +132,7 @@ class AttentionBackend(ABC):
                 **kwargs,
             )
         else:
+            _maybe_capture_q_obs(forward_batch, layer.layer_id, q)
             return self.forward_extend(
                 q,
                 k,
