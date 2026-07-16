@@ -22,6 +22,13 @@ try:
 except ImportError:
     quest_csr_fill_triton = None
 
+try:
+    import triton
+
+    from sglang.srt.layers.attention.utils import chunkkv_fa3_fill_triton
+except ImportError:
+    chunkkv_fa3_fill_triton = None
+
 
 
 if TYPE_CHECKING:
@@ -436,6 +443,12 @@ class KSEController:
         """
         self._init_layer_ids()
 
+        use_page_table = hasattr(attn_backend, "quest_page_table_bufs")
+        if use_page_table:
+            return self._prepare_cuda_graph_replay_fa3(
+                forward_batch, attn_backend, bs
+            )
+
         use_flashinfer_wrappers = hasattr(attn_backend, "quest_kse_wrappers")
         if use_flashinfer_wrappers:
             return self._prepare_cuda_graph_replay_flashinfer(
@@ -671,6 +684,137 @@ class KSEController:
                 attn_backend.quest_num_kv_splits_bufs[lid_idx][:bs],
                 filled_lens,
             )
+
+
+
+    # ------------------------------------------------------------------
+    # FlashAttention (fa3) CG replay
+    # ------------------------------------------------------------------
+
+    def _prepare_cuda_graph_replay_fa3(
+        self,
+        forward_batch: ForwardBatch,
+        attn_backend: Any,
+        bs: int,
+    ) -> None:
+        """fa3 CG replay: fill per-layer page_table + cache_seqlens buffers."""
+        metadata = attn_backend.forward_metadata
+        full_page_table = metadata.page_table
+        full_cache_seqlens = metadata.cache_seqlens_int32
+
+        if not self._has_cached_queries or not self._cached_queries:
+            self._fill_full_attention_bufs_fa3(
+                attn_backend, full_page_table, full_cache_seqlens, bs
+            )
+            return
+
+        first_q = next(iter(self._cached_queries.values()))
+        actual_bs = first_q.shape[0]
+        actual_bs = min(actual_bs, forward_batch.batch_size, bs)
+
+        self.adapter.save_dense_metadata(metadata)
+
+        results = self.policy.select_all_layers(
+            self._cached_queries,
+            self._batch_layer_ids,
+            forward_batch.req_pool_indices[:actual_bs],
+            forward_batch.seq_lens[:actual_bs],
+            forward_batch,
+        )
+
+        first_result = results[self._batch_layer_ids[0]]
+        if not first_result.sparse_mask.any():
+            self._fill_full_attention_bufs_fa3(
+                attn_backend, full_page_table, full_cache_seqlens, bs
+            )
+            return
+
+        self._fill_sparse_bufs_fa3(
+            attn_backend, results, forward_batch,
+            full_page_table, full_cache_seqlens, bs, actual_bs,
+        )
+
+        self._step_precomputed = True
+
+    def _fill_full_attention_bufs_fa3(
+        self,
+        attn_backend: Any,
+        full_page_table: "torch.Tensor",
+        full_cache_seqlens: "torch.Tensor",
+        bs: int,
+    ) -> None:
+        """Fill fa3 per-layer CG buffers with full-attention data."""
+        for lid_idx in range(len(self._batch_layer_ids)):
+            buf_pt = attn_backend.quest_page_table_bufs[lid_idx]
+            buf_sl = attn_backend.quest_cache_seqlens_bufs[lid_idx]
+            cols = min(full_page_table.shape[1], buf_pt.shape[1])
+            buf_pt[:bs, :cols] = full_page_table[:bs, :cols]
+            buf_sl[:bs] = full_cache_seqlens[:bs]
+        self._step_precomputed = True
+
+    def _fill_sparse_bufs_fa3(
+        self,
+        attn_backend: Any,
+        results: dict,
+        forward_batch: "ForwardBatch",
+        full_page_table: "torch.Tensor",
+        full_cache_seqlens: "torch.Tensor",
+        bs: int,
+        actual_bs: int,
+    ) -> None:
+        """Fill fa3 per-layer CG buffers from sparse SelectionResults."""
+        import torch
+
+        page_size = self.config.page_size
+        backend_page_size = attn_backend.page_size
+        pages_per_sparse = page_size // backend_page_size
+        max_backend_cols = full_page_table.shape[1]
+        offsets = torch.arange(
+            pages_per_sparse, device=full_page_table.device
+        )
+
+        for lid_idx, lid in enumerate(self._batch_layer_ids):
+            buf_pt = attn_backend.quest_page_table_bufs[lid_idx]
+            buf_sl = attn_backend.quest_cache_seqlens_bufs[lid_idx]
+
+            if lid not in results:
+                continue
+
+            result = results[lid]
+            sel = result.selected_indices[:actual_bs]
+            vlen = result.valid_lengths[:actual_bs]
+            sparse_mask = result.sparse_mask[:actual_bs]
+
+            dense_mask = ~sparse_mask
+            if dense_mask.any():
+                cols = min(max_backend_cols, buf_pt.shape[1])
+                dense_idx = dense_mask.nonzero(as_tuple=True)[0]
+                buf_pt[dense_idx, :cols] = full_page_table[dense_idx, :cols]
+                buf_sl[dense_idx] = full_cache_seqlens[dense_idx]
+
+            sparse_idx = sparse_mask.nonzero(as_tuple=True)[0]
+            for i_t in sparse_idx:
+                i = i_t.item()
+                n_sel = int(vlen[i].item())
+                if n_sel == 0:
+                    buf_sl[i] = 0
+                    continue
+                selected = sel[i, :n_sel].long()
+                bp_indices = (
+                    selected.unsqueeze(1) * pages_per_sparse + offsets
+                ).reshape(-1)
+                bp_indices = bp_indices[bp_indices < max_backend_cols]
+                n_bp = min(bp_indices.shape[0], buf_pt.shape[1])
+                if n_bp > 0:
+                    buf_pt[i, :n_bp] = full_page_table[i, bp_indices[:n_bp]]
+                buf_sl[i] = n_bp * backend_page_size
+
+            if actual_bs < bs:
+                cols = min(full_page_table.shape[1], buf_pt.shape[1])
+                buf_pt[actual_bs:bs, :cols] = full_page_table[
+                    actual_bs:bs, :cols
+                ]
+                buf_sl[actual_bs:bs] = full_cache_seqlens[actual_bs:bs]
 
 
     # ------------------------------------------------------------------
@@ -916,6 +1060,9 @@ class KSEController:
     ) -> None:
         """CG replay for uniform policies (ChunkKV, StreamingLLM) on all backends."""
         self._init_layer_ids()
+        use_page_table = hasattr(attn_backend, "quest_page_table_bufs")
+        if use_page_table:
+            return self._prepare_uniform_cg_fa3(forward_batch, attn_backend, bs)
         use_flashinfer = hasattr(attn_backend, "quest_kse_wrappers")
         if use_flashinfer:
             return self._prepare_uniform_cg_flashinfer(
@@ -1127,6 +1274,128 @@ class KSEController:
             safe = min(total, other_indices.shape[0])
             other_indices[:safe] = buf_indices[:safe]
 
+
+
+    def _prepare_uniform_cg_fa3(
+        self,
+        forward_batch: ForwardBatch,
+        attn_backend: Any,
+        bs: int,
+    ) -> None:
+        """fa3 CG for uniform PAGE-granularity policies (ChunkKV)."""
+        metadata = attn_backend.forward_metadata
+        full_page_table = metadata.page_table
+        full_cache_seqlens = metadata.cache_seqlens_int32
+        actual_bs = min(bs, forward_batch.batch_size)
+
+        result = self.policy.select(
+            query=None,
+            layer_id=-1,
+            req_pool_indices=forward_batch.req_pool_indices[:actual_bs],
+            seq_lens=forward_batch.seq_lens[:actual_bs],
+            forward_batch=forward_batch,
+        )
+
+        if not result.sparse_mask.any():
+            self._fill_full_attention_bufs_fa3(
+                attn_backend, full_page_table, full_cache_seqlens, bs
+            )
+            return
+
+        page_size = self.config.page_size
+        backend_page_size = attn_backend.page_size
+        pages_per_sparse = page_size // backend_page_size
+
+        sel = result.selected_indices[:actual_bs]
+        vlen = result.valid_lengths[:actual_bs]
+        sparse_mask = result.sparse_mask[:actual_bs]
+
+        if (
+            chunkkv_fa3_fill_triton is not None
+            and hasattr(attn_backend, "quest_page_table_flat")
+        ):
+            if actual_bs < bs:
+                full_sparse_mask = torch.zeros(
+                    bs, dtype=torch.bool, device=sparse_mask.device
+                )
+                full_sparse_mask[:actual_bs] = sparse_mask
+            else:
+                full_sparse_mask = sparse_mask
+
+            num_layers = len(self._batch_layer_ids)
+            page_block = triton.next_power_of_2(max(pages_per_sparse, 1))
+            if page_block < 16:
+                page_block = 16
+
+            chunkkv_fa3_fill_triton[(num_layers,)](
+                sel,
+                vlen,
+                full_sparse_mask,
+                full_page_table,
+                full_cache_seqlens,
+                attn_backend.quest_page_table_flat,
+                attn_backend.quest_cache_seqlens_flat,
+                sel_stride_row=sel.stride(0),
+                full_pt_stride_row=full_page_table.stride(0),
+                out_pt_stride_layer=attn_backend.quest_page_table_flat.stride(0),
+                out_pt_stride_row=attn_backend.quest_page_table_flat.stride(1),
+                out_sl_stride=attn_backend.quest_cache_seqlens_flat.stride(0),
+                num_reqs=bs,
+                pages_per_sparse=pages_per_sparse,
+                max_sparse_cols=attn_backend.quest_max_sparse_backend_pages,
+                PAGE_BLOCK=page_block,
+                COPY_BLOCK=512,
+            )
+            self._step_precomputed = True
+            return
+
+        # Fallback: Python loop with seq_len clipping fix
+        buf_pt = attn_backend.quest_page_table_bufs[0]
+        buf_sl = attn_backend.quest_cache_seqlens_bufs[0]
+        offsets = torch.arange(
+            pages_per_sparse, device=full_page_table.device
+        )
+
+        dense_mask = ~sparse_mask
+        if dense_mask.any():
+            cols = min(full_page_table.shape[1], buf_pt.shape[1])
+            dense_idx = dense_mask.nonzero(as_tuple=True)[0]
+            buf_pt[dense_idx, :cols] = full_page_table[dense_idx, :cols]
+            buf_sl[dense_idx] = full_cache_seqlens[dense_idx]
+
+        sparse_idx = sparse_mask.nonzero(as_tuple=True)[0]
+        for i_t in sparse_idx:
+            i = i_t.item()
+            n_sel = int(vlen[i].item())
+            if n_sel == 0:
+                buf_sl[i] = 0
+                continue
+            selected = sel[i, :n_sel].long()
+            bp_indices = (
+                selected.unsqueeze(1) * pages_per_sparse + offsets
+            ).reshape(-1)
+            seq_len_i = int(forward_batch.seq_lens[i].item())
+            bp_indices = bp_indices[bp_indices < seq_len_i]
+            n_bp = min(bp_indices.shape[0], buf_pt.shape[1])
+            if n_bp > 0:
+                buf_pt[i, :n_bp] = full_page_table[i, bp_indices[:n_bp]]
+            buf_sl[i] = n_bp * backend_page_size
+
+        if actual_bs < bs:
+            cols = min(full_page_table.shape[1], buf_pt.shape[1])
+            buf_pt[actual_bs:bs, :cols] = full_page_table[
+                actual_bs:bs, :cols
+            ]
+            buf_sl[actual_bs:bs] = full_cache_seqlens[actual_bs:bs]
+
+        for lid_idx in range(1, len(self._batch_layer_ids)):
+            other_pt = attn_backend.quest_page_table_bufs[lid_idx]
+            other_sl = attn_backend.quest_cache_seqlens_bufs[lid_idx]
+            cols = min(buf_pt.shape[1], other_pt.shape[1])
+            other_pt[:bs, :cols] = buf_pt[:bs, :cols]
+            other_sl[:bs] = buf_sl[:bs]
+
+        self._step_precomputed = True
 
     def after_cuda_graph_forward(self, forward_batch: ForwardBatch) -> None:
         """Update bounding boxes after CUDA graph forward pass."""

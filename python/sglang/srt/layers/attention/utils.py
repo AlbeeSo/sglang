@@ -226,6 +226,109 @@ def quest_csr_fill_triton(
 
         tl.store(indptr_flat_ptr + indptr_base + req_idx + 1, offset)
 
+
+@triton.jit
+def chunkkv_fa3_fill_triton(
+    selected_indices_ptr,
+    valid_lengths_ptr,
+    sparse_mask_ptr,
+    full_page_table_ptr,
+    full_cache_seqlens_ptr,
+    out_page_table_ptr,
+    out_seqlens_ptr,
+    sel_stride_row: tl.constexpr,
+    full_pt_stride_row: tl.constexpr,
+    out_pt_stride_layer: tl.constexpr,
+    out_pt_stride_row: tl.constexpr,
+    out_sl_stride: tl.constexpr,
+    num_reqs,
+    pages_per_sparse: tl.constexpr,
+    max_sparse_cols: tl.constexpr,
+    PAGE_BLOCK: tl.constexpr,
+    COPY_BLOCK: tl.constexpr,
+):
+    """Fill fa3 per-layer CG buffers from ChunkKV page selection.
+
+    Grid: (num_layers,) — one program per layer.
+    Clips expanded token indices to seq_len (not max_backend_cols).
+    """
+    lid = tl.program_id(axis=0)
+
+    for req_idx in range(num_reqs):
+        is_sparse = tl.load(sparse_mask_ptr + req_idx)
+
+        if is_sparse:
+            n_sel = tl.load(valid_lengths_ptr + req_idx).to(tl.int32)
+            seq_len = tl.load(full_cache_seqlens_ptr + req_idx).to(tl.int32)
+
+            offset = 0
+            for p in range(n_sel):
+                page_idx = tl.load(
+                    selected_indices_ptr + req_idx * sel_stride_row + p
+                ).to(tl.int32)
+                page_start = page_idx * pages_per_sparse
+
+                tok_offsets = tl.arange(0, PAGE_BLOCK)
+                tok_mask = (tok_offsets < pages_per_sparse) & (
+                    (page_start + tok_offsets) < seq_len
+                )
+                out_mask = tok_mask & ((offset + tok_offsets) < max_sparse_cols)
+
+                phys = tl.load(
+                    full_page_table_ptr
+                    + req_idx * full_pt_stride_row
+                    + page_start
+                    + tok_offsets,
+                    mask=tok_mask,
+                    other=0,
+                )
+                tl.store(
+                    out_page_table_ptr
+                    + lid * out_pt_stride_layer
+                    + req_idx * out_pt_stride_row
+                    + offset
+                    + tok_offsets,
+                    phys,
+                    mask=out_mask,
+                )
+
+                offset += tl.sum(tok_mask.to(tl.int32))
+
+            tl.store(
+                out_seqlens_ptr + lid * out_sl_stride + req_idx,
+                offset,
+            )
+
+        else:
+            cache_sl = tl.load(full_cache_seqlens_ptr + req_idx).to(tl.int32)
+            n_copy = tl.minimum(cache_sl, max_sparse_cols)
+
+            num_loops = tl.cdiv(n_copy, COPY_BLOCK)
+            for i in range(num_loops):
+                blk_off = tl.arange(0, COPY_BLOCK) + i * COPY_BLOCK
+                blk_mask = blk_off < n_copy
+                data = tl.load(
+                    full_page_table_ptr
+                    + req_idx * full_pt_stride_row
+                    + blk_off,
+                    mask=blk_mask,
+                    other=0,
+                )
+                tl.store(
+                    out_page_table_ptr
+                    + lid * out_pt_stride_layer
+                    + req_idx * out_pt_stride_row
+                    + blk_off,
+                    data,
+                    mask=blk_mask,
+                )
+
+            tl.store(
+                out_seqlens_ptr + lid * out_sl_stride + req_idx,
+                cache_sl,
+            )
+
+
 def get_num_page_per_block_flashmla(page_size: int = 64) -> int:
     num_page_per_block = _FLASHMLA_CREATE_KV_BLOCK_SIZE // page_size
     return num_page_per_block

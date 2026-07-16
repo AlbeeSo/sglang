@@ -397,6 +397,20 @@ class FlashAttentionBackend(AttentionBackend):
             else 0
         )
 
+        self.kse_enabled = getattr(model_runner.server_args, "enable_kse", False)
+        if self.kse_enabled:
+            self.kse_policy = model_runner.server_args.kse_policy
+            self.kse_start_layer = model_runner.server_args.kse_start_layer
+            kse_end = model_runner.server_args.kse_end_layer
+            self.kse_end_layer = (
+                kse_end
+                if kse_end > 0
+                else model_runner.model_config.num_hidden_layers
+            )
+            self.kse_page_size = model_runner.server_args.kse_page_size
+            self.kse_budget_ratio = model_runner.server_args.kse_token_budget_ratio
+            self.kse_num_recent_pages = model_runner.server_args.kse_num_recent_pages
+
     def init_forward_metadata(self, forward_batch: ForwardBatch):
         """Initialize forward metadata hence all layers in the forward pass can reuse it."""
         metadata = FlashAttentionMetadata()
@@ -1211,7 +1225,17 @@ class FlashAttentionBackend(AttentionBackend):
                 )
             else:
                 page_table = metadata.page_table
-                if is_swa_layer and self.use_sliding_window_kv_pool:
+                cache_seqlens = metadata.cache_seqlens_int32
+                if (
+                    self.kse_enabled
+                    and hasattr(self, "quest_page_table_bufs")
+                    and self.kse_start_layer <= layer.layer_id < self.kse_end_layer
+                ):
+                    layer_idx = layer.layer_id - self.kse_start_layer
+                    bs = page_table.shape[0]
+                    page_table = self.quest_page_table_bufs[layer_idx][:bs]
+                    cache_seqlens = self.quest_cache_seqlens_bufs[layer_idx][:bs]
+                elif is_swa_layer and self.use_sliding_window_kv_pool:
                     if metadata.swa_page_table is not None:
                         page_table = metadata.swa_page_table
                     else:
@@ -1220,7 +1244,6 @@ class FlashAttentionBackend(AttentionBackend):
                                 metadata.page_table
                             )
                         )
-                cache_seqlens = metadata.cache_seqlens_int32
                 cu_seqlens_k = metadata.cu_seqlens_k
                 max_seqlen_q = metadata.max_seq_len_q
                 q_reshaped = q.contiguous().view(
@@ -1419,6 +1442,69 @@ class FlashAttentionBackend(AttentionBackend):
                 dtype=torch.int32,
                 device=self.device,
             )
+
+        if self.kse_enabled and self.kse_policy == "quest":
+            num_kse_layers = self.kse_end_layer - self.kse_start_layer
+            kse_max_pages = (
+                self.max_context_len + self.kse_page_size - 1
+            ) // self.kse_page_size
+            max_sparse_kse_pages = min(
+                int(self.kse_budget_ratio * kse_max_pages)
+                + self.kse_num_recent_pages
+                + 1,
+                kse_max_pages,
+            )
+            pages_per_sparse = self.kse_page_size // self.page_size
+            max_sparse_backend_pages = max_sparse_kse_pages * pages_per_sparse
+            self.quest_page_table_bufs = [
+                torch.zeros(
+                    max_bs,
+                    max_sparse_backend_pages,
+                    dtype=torch.int32,
+                    device=self.device,
+                )
+                for _ in range(num_kse_layers)
+            ]
+            self.quest_cache_seqlens_bufs = [
+                torch.zeros(max_bs, dtype=torch.int32, device=self.device)
+                for _ in range(num_kse_layers)
+            ]
+            self.quest_cg_max_bs = max_bs
+            self.quest_num_kse_layers = num_kse_layers
+            self.quest_max_sparse_backend_pages = max_sparse_backend_pages
+
+        if self.kse_enabled and self.kse_policy == "chunkkv":
+            num_kse_layers = self.kse_end_layer - self.kse_start_layer
+            kse_max_pages = (
+                self.max_context_len + self.kse_page_size - 1
+            ) // self.kse_page_size
+            max_sparse_kse_pages = min(
+                int(self.kse_budget_ratio * kse_max_pages)
+                + self.kse_num_recent_pages
+                + 1,
+                kse_max_pages,
+            )
+            pages_per_sparse = self.kse_page_size // self.page_size
+            max_sparse_backend_pages = max_sparse_kse_pages * pages_per_sparse
+            self.quest_page_table_flat = torch.zeros(
+                num_kse_layers,
+                max_bs,
+                max_sparse_backend_pages,
+                dtype=torch.int32,
+                device=self.device,
+            )
+            self.quest_page_table_bufs = [
+                self.quest_page_table_flat[i] for i in range(num_kse_layers)
+            ]
+            self.quest_cache_seqlens_flat = torch.zeros(
+                num_kse_layers, max_bs, dtype=torch.int32, device=self.device
+            )
+            self.quest_cache_seqlens_bufs = [
+                self.quest_cache_seqlens_flat[i] for i in range(num_kse_layers)
+            ]
+            self.quest_cg_max_bs = max_bs
+            self.quest_num_kse_layers = num_kse_layers
+            self.quest_max_sparse_backend_pages = max_sparse_backend_pages
 
         # This is used by draft decode's first half of metadata when topk > 1
         if self.topk > 1:
@@ -1751,6 +1837,23 @@ class FlashAttentionBackend(AttentionBackend):
                     0, batch_size + 1, dtype=torch.int32, device=device
                 )
                 self.decode_cuda_graph_metadata[bs] = metadata
+
+                if (
+                    self.kse_enabled
+                    and hasattr(self, "quest_page_table_bufs")
+                ):
+                    max_pg = metadata.page_table.shape[1]
+                    for lid_idx in range(len(self.quest_page_table_bufs)):
+                        cols = min(
+                            max_pg,
+                            self.quest_page_table_bufs[lid_idx].shape[1],
+                        )
+                        self.quest_page_table_bufs[lid_idx][:bs, :cols] = (
+                            metadata.page_table[:bs, :cols]
+                        )
+                        self.quest_cache_seqlens_bufs[lid_idx][:bs] = (
+                            metadata.cache_seqlens_int32[:bs]
+                        )
 
                 self._maybe_update_local_attn_metadata_for_capture(metadata, batch_size)
 
