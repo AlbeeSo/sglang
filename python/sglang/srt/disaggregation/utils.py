@@ -116,8 +116,11 @@ class MetadataBuffers:
         hidden_states_dtype: torch.dtype,
         max_top_logprobs_num: int = 128,
         custom_mem_pool: torch.cuda.MemPool = None,
+        enable_kse: bool = False,
+        kse_max_pages: int = 0,
     ):
         self.custom_mem_pool = custom_mem_pool
+        self.enable_kse = enable_kse
         bootstrap_room_dtype = torch.uint64
         device = "cpu"
         if is_npu():
@@ -170,6 +173,15 @@ class MetadataBuffers:
                 (size, 8), dtype=bootstrap_room_dtype, device=device
             )
 
+            # KSE ChunkKV PD state transfer
+            if enable_kse and kse_max_pages > 0:
+                self.kse_base_page_indices = torch.zeros(
+                    (size, kse_max_pages), dtype=torch.int32, device=device
+                )
+                self.kse_base_page_count = torch.zeros(
+                    (size, 16), dtype=torch.int32, device=device
+                )
+
     def get_buf_infos(self):
         ptrs = [
             self.output_ids.data_ptr(),
@@ -207,6 +219,13 @@ class MetadataBuffers:
             self.output_hidden_states[0].nbytes,
             self.bootstrap_room[0].nbytes,
         ]
+        if self.enable_kse and hasattr(self, "kse_base_page_indices"):
+            ptrs.append(self.kse_base_page_indices.data_ptr())
+            ptrs.append(self.kse_base_page_count.data_ptr())
+            data_lens.append(self.kse_base_page_indices.nbytes)
+            data_lens.append(self.kse_base_page_count.nbytes)
+            item_lens.append(self.kse_base_page_indices[0].nbytes)
+            item_lens.append(self.kse_base_page_count[0].nbytes)
         return ptrs, data_lens, item_lens
 
     def get_buf(self, idx: int):
@@ -267,6 +286,25 @@ class MetadataBuffers:
         self.bootstrap_room[req.metadata_buffer_index, 0] = (
             req.bootstrap_room if req.bootstrap_room is not None else 0
         )
+
+    def set_kse_buf(self, idx: int, page_indices: list, prefill_num_pages: int):
+        if not hasattr(self, "kse_base_page_indices"):
+            return
+        count = min(len(page_indices), self.kse_base_page_indices.shape[1])
+        self.kse_base_page_indices[idx].zero_()
+        self.kse_base_page_indices[idx, :count] = torch.tensor(
+            page_indices[:count], dtype=torch.int32
+        )
+        self.kse_base_page_count[idx].zero_()
+        self.kse_base_page_count[idx, 0] = count
+        self.kse_base_page_count[idx, 1] = prefill_num_pages
+
+    def get_kse_buf(self, idx: int):
+        if not hasattr(self, "kse_base_page_indices"):
+            return None, 0, 0
+        count = self.kse_base_page_count[idx, 0].item()
+        prefill_num_pages = self.kse_base_page_count[idx, 1].item()
+        return self.kse_base_page_indices[idx], count, prefill_num_pages
 
 
 #########################

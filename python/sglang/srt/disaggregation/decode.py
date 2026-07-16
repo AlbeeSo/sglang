@@ -908,6 +908,26 @@ class DecodeTransferQueue:
                 output_top_logprobs_idx[: decode_req.req.top_logprobs_num].tolist()
             )
 
+        # Inject KSE ChunkKV state from prefill
+        if self.metadata_buffers.enable_kse:
+            kse_pages, kse_count, kse_prefill_num_pages = (
+                self.metadata_buffers.get_kse_buf(idx)
+            )
+            if kse_count > 0:
+                kse_controller = getattr(
+                    self.scheduler.tp_worker.model_runner, "kse_controller", None
+                )
+                if kse_controller is not None and hasattr(
+                    kse_controller.policy, "_base_page_indices"
+                ):
+                    decode_key = int(decode_req.req.req_pool_idx)
+                    kse_controller.policy._base_page_indices[decode_key] = (
+                        kse_pages[:kse_count].tolist()
+                    )
+                    kse_controller.policy._prefill_num_pages[decode_key] = (
+                        kse_prefill_num_pages
+                    )
+
         decode_req.kv_receiver.clear()
         decode_req.kv_receiver = None
         decode_req.req.time_stats.set_wait_queue_entry_time()

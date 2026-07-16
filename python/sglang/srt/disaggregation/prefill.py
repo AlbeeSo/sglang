@@ -717,6 +717,21 @@ class SchedulerDisaggregationPrefillMixin:
         if last_chunk:
             self.disagg_metadata_buffers.set_buf(req)
 
+            # Pack KSE ChunkKV state for PD transfer
+            kse_controller = getattr(
+                self.tp_worker.model_runner, "kse_controller", None
+            )
+            if kse_controller is not None and hasattr(kse_controller.policy, "_base_page_indices"):
+                req_key = int(req.req_pool_idx)
+                base_pages = kse_controller.policy._base_page_indices.get(req_key)
+                if base_pages is not None:
+                    prefill_num_pages = kse_controller.policy._prefill_num_pages.get(
+                        req_key, 0
+                    )
+                    self.disagg_metadata_buffers.set_kse_buf(
+                        req.metadata_buffer_index, base_pages, prefill_num_pages
+                    )
+
             # Prepare extra pool indices for hybrid models
             if isinstance(
                 self.token_to_kv_pool_allocator.get_kvcache(), HybridLinearKVPool
