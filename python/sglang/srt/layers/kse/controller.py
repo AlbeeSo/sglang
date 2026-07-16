@@ -30,8 +30,6 @@ try:
 except ImportError:
     chunkkv_fa3_fill_triton = None
 
-
-
 if TYPE_CHECKING:
     from sglang.srt.mem_cache.memory_pool import KVCache, ReqToTokenPool
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
@@ -102,6 +100,10 @@ class KSEController:
 
         self._pending_eviction_hints: list = []
 
+        # Swap-in mode (P4)
+        self.swap_in_mode: bool = False
+        self.swap_in_adapter = None
+
         self._cached_result: Optional[SelectionResult] = None
         self._cached_step: int = -1
         self._metadata_saved: bool = False
@@ -170,6 +172,27 @@ class KSEController:
             total_mb, num_layers, max_sparse, assumed_max_bs, retention.value,
         )
 
+    # ---- Swap-in initialization ------------------------------------------
+
+    def init_swap_in(self, host_kv_manager, device_buffer_slots, allocator) -> None:
+        """Enable CPU swap-in mode.  Called from model_runner after pool init."""
+        from sglang.srt.layers.kse.swap_in_adapter import SwapInAdapter
+
+        self.swap_in_adapter = SwapInAdapter(
+            config=self.config,
+            device=device_buffer_slots.device,
+            host_kv_manager=host_kv_manager,
+            device_pool=self.token_to_kv_pool,
+            device_buffer_slots=device_buffer_slots,
+            req_to_token_pool=self.req_to_token_pool,
+            kv_pool_allocator=allocator,
+        )
+        self._swap_in_allocator = allocator
+        self.swap_in_mode = True
+        self.adapter = self.swap_in_adapter
+        logger.info("KSE swap-in mode enabled (device buffer: %d slots)",
+                     device_buffer_slots.shape[0])
+
     # ---- Hook: request lifecycle ----------------------------------------
 
     def on_request_begin(self, req) -> None:
@@ -177,6 +200,24 @@ class KSEController:
 
     def on_request_end(self, req) -> None:
         self.policy.on_request_end(req)
+        if self.swap_in_mode and req.req_pool_idx is not None:
+            if req.req_pool_idx in self.swap_in_adapter._host_seq_lens:
+                offloaded = self.swap_in_adapter._offloaded_prefill_len.get(
+                    req.req_pool_idx, 0
+                )
+                if offloaded > 0 and req.kv_committed_len > offloaded:
+                    decode_len = req.kv_committed_len - offloaded
+                    self.req_to_token_pool.req_to_token[
+                        req.req_pool_idx, :decode_len
+                    ] = self.req_to_token_pool.req_to_token[
+                        req.req_pool_idx, offloaded:req.kv_committed_len
+                    ].clone()
+                    req.kv_committed_len = decode_len
+                    req.kv_allocated_len = decode_len
+                elif offloaded > 0:
+                    req.kv_committed_len = 0
+                    req.kv_allocated_len = 0
+                self.swap_in_adapter.unregister_request(req.req_pool_idx)
         self._has_cached_queries = False
         self._cached_queries.clear()
         self._cached_cg_selections = None
@@ -212,6 +253,19 @@ class KSEController:
                 seq_lens=forward_batch.seq_lens,
                 forward_batch=forward_batch,
             )
+
+        if self.swap_in_mode:
+            keep_count = 64
+            bs = forward_batch.seq_lens.shape[0]
+            for i in range(bs):
+                req_pool_idx = int(forward_batch.req_pool_indices[i].item())
+                seq_len = int(forward_batch.seq_lens[i].item())
+                if seq_len <= keep_count:
+                    continue
+                self.swap_in_adapter.register_request(req_pool_idx, max(seq_len * 2, 8192))
+                self.swap_in_adapter.offload_prefill_kv(
+                    req_pool_idx, seq_len
+                )
 
     def get_page_diff_stats(self) -> tuple:
         """Return (avg_page_diff_ratio, count) for score-caching diagnostics."""
@@ -324,6 +378,11 @@ class KSEController:
         ):
             if not self._step_precomputed:
                 self._batch_precompute(forward_batch, forward_metadata)
+            # Swap-in pipeline: per-layer DMA with prefetch overlap
+            if self.swap_in_mode and self.swap_in_adapter._pipeline_active:
+                return self.swap_in_adapter.pipeline_apply(
+                    layer_id, forward_metadata, forward_batch
+                )
             if layer_id in self._precomputed_kv:
                 kv_indptr, kv_indices = self._precomputed_kv[layer_id]
                 forward_metadata.kv_indptr = kv_indptr
@@ -331,6 +390,12 @@ class KSEController:
                 return forward_metadata
 
         result = self._get_selection(query, layer_id, forward_batch)
+        if layer_id == self.config.start_layer and self.swap_in_mode:
+            logger.debug(
+                "KSE.before_attention: adapter.apply (layer=%d bs=%d sparse=%s)",
+                layer_id, result.selected_indices.shape[0],
+                result.sparse_mask.tolist() if result.sparse_mask is not None else None,
+            )
         return self.adapter.apply(result, forward_metadata, forward_batch, layer_id)
 
     # ---- Hook: after each layer's attention -----------------------------
@@ -360,6 +425,9 @@ class KSEController:
                 self._has_cached_queries = True
                 self._cg_step_counter += 1
                 self._cached_cg_stacked = None
+                if self.swap_in_mode and self.swap_in_adapter._pipeline_active:
+                    self.swap_in_adapter.end_pipeline()
+            self._backup_new_token_if_swap_in(layer_id, forward_batch)
             return
 
         # Per-layer mode (fallback for first step or non-Quest)
@@ -384,10 +452,38 @@ class KSEController:
             self._cg_step_counter += 1
             self._cached_cg_stacked = None
 
+        self._backup_new_token_if_swap_in(layer_id, forward_batch)
+
+    def _backup_new_token_if_swap_in(
+        self, layer_id: int, forward_batch: ForwardBatch
+    ) -> None:
+        """Backup new token KV to host after each layer's attention (swap-in mode)."""
+        if not self.swap_in_mode or not forward_batch.forward_mode.is_decode():
+            return
+        end_layer = (
+            self.config.end_layer
+            if self.config.end_layer > 0
+            else self.token_to_kv_pool.layer_num
+        )
+        is_last = layer_id == end_layer - 1
+        bs = forward_batch.seq_lens.shape[0]
+        for i in range(bs):
+            req_pool_idx = int(forward_batch.req_pool_indices[i].item())
+            if req_pool_idx not in self.swap_in_adapter._host_seq_lens:
+                continue
+            self.swap_in_adapter.backup_new_token(
+                req_pool_idx,
+                forward_batch.out_cache_loc[i : i + 1],
+                layer_id,
+                is_last,
+            )
+
     # ---- eviction hint pipeline -------------------------------------------
 
     def _generate_eviction_hints(self, forward_batch: ForwardBatch) -> None:
         """Ask the policy for eviction candidates and queue hints."""
+        if self.swap_in_mode:
+            return
         retention = self.policy.retention_policy()
         if retention == RetentionPolicy.MASK:
             return
@@ -433,6 +529,15 @@ class KSEController:
             forward_batch,
         )
         self._precomputed_results = results
+
+        # Swap-in pipeline: store results only, DMA deferred to per-layer
+        if self.swap_in_mode:
+            self.swap_in_adapter.prepare_pipeline(
+                results, forward_batch, self._batch_layer_ids
+            )
+            self._precomputed_kv = {}
+            self._step_precomputed = True
+            return
 
         if hasattr(self.adapter, "apply_all_layers"):
             self._precomputed_kv = self.adapter.apply_all_layers(
@@ -495,6 +600,9 @@ class KSEController:
         so they are valid for the full ``bs`` range.
         """
         self._init_layer_ids()
+
+        if self.swap_in_mode:
+            return self._prepare_cg_swap_in(forward_batch, attn_backend, bs)
 
         use_page_table = hasattr(attn_backend, "quest_page_table_bufs")
         if use_page_table:
@@ -622,6 +730,63 @@ class KSEController:
 
         self._step_precomputed = True
 
+    def _prepare_cg_swap_in(
+        self,
+        forward_batch: ForwardBatch,
+        attn_backend: Any,
+        bs: int,
+    ) -> None:
+        """CG replay path for swap-in mode: DMA + fill flat buffers."""
+        full_indptr = attn_backend.kv_indptr
+        full_indices = attn_backend.cuda_graph_kv_indices
+
+        if not self._has_cached_queries or not self._cached_queries:
+            self._fill_full_attention_bufs(
+                attn_backend, full_indptr, full_indices, bs
+            )
+            return
+
+        actual_bs = min(forward_batch.batch_size, bs)
+        self._init_cg_bounds(attn_backend.max_context_len)
+
+        stacked_q = self._build_stacked_queries_gqa(actual_bs)
+        all_indices, all_valid_lengths, sparse_mask = (
+            self.policy.select_all_layers_cg(
+                stacked_q,
+                self._batch_layer_ids,
+                forward_batch.req_pool_indices[:actual_bs],
+                forward_batch.seq_lens[:actual_bs],
+                forward_batch,
+                max_pages_hint=self._max_pages_cg,
+                max_budget_hint=self._max_budget_cg,
+            )
+        )
+
+        self._cg_step_counter += 1
+
+        if not sparse_mask.any():
+            self._fill_full_attention_bufs(
+                attn_backend, full_indptr, full_indices, bs
+            )
+            return
+
+        self.swap_in_adapter.prepare_for_cuda_graph(
+            all_indices,
+            all_valid_lengths,
+            sparse_mask,
+            forward_batch,
+            self._batch_layer_ids,
+            attn_backend.quest_kv_indptr_bufs,
+            attn_backend.quest_kv_indices_bufs,
+            attn_backend.quest_num_kv_splits_bufs,
+            full_indptr,
+            full_indices,
+            bs,
+            attn_backend.get_num_kv_splits,
+        )
+
+        self._step_precomputed = True
+
     def _prepare_cg_legacy(
         self,
         forward_batch: ForwardBatch,
@@ -737,12 +902,6 @@ class KSEController:
                 attn_backend.quest_num_kv_splits_bufs[lid_idx][:bs],
                 filled_lens,
             )
-
-
-
-    # ------------------------------------------------------------------
-    # FlashAttention (fa3) CG replay
-    # ------------------------------------------------------------------
 
     def _prepare_cuda_graph_replay_fa3(
         self,
@@ -868,7 +1027,6 @@ class KSEController:
                     actual_bs:bs, :cols
                 ]
                 buf_sl[actual_bs:bs] = full_cache_seqlens[actual_bs:bs]
-
 
     # ------------------------------------------------------------------
     # FlashInfer CG replay
@@ -1104,7 +1262,6 @@ class KSEController:
                     self._cg_page_diff_count,
                 )
 
-
     def prepare_uniform_cuda_graph_replay(
         self,
         forward_batch: ForwardBatch,
@@ -1125,6 +1282,75 @@ class KSEController:
             return self._prepare_chunkkv_cg_triton(
                 forward_batch, attn_backend, bs
             )
+
+    def _prepare_chunkkv_cg_triton(
+        self,
+        forward_batch: ForwardBatch,
+        attn_backend: Any,
+        bs: int,
+    ) -> None:
+        """Fill shared KSE CG buffers for ChunkKV on Triton (same indices all layers)."""
+        actual_bs = min(bs, forward_batch.batch_size)
+        page_size = self.config.page_size
+
+        result = self.policy.select(
+            query=None,
+            layer_id=-1,
+            req_pool_indices=forward_batch.req_pool_indices[:actual_bs],
+            seq_lens=forward_batch.seq_lens[:actual_bs],
+            forward_batch=forward_batch,
+        )
+
+        req_to_token = self.req_to_token_pool.req_to_token
+        kse_indptr = attn_backend.kse_kv_indptr
+        kse_indices = attn_backend.cuda_graph_kse_kv_indices
+        kse_splits = attn_backend.cuda_graph_kse_num_kv_splits
+        offsets_range = torch.arange(page_size, device=self.policy.device)
+
+        kse_indptr[0] = 0
+        offset = 0
+
+        for i in range(actual_bs):
+            req_idx = forward_batch.req_pool_indices[i]
+            sl = int(forward_batch.seq_lens[i].item())
+
+            if not result.sparse_mask[i]:
+                count = sl
+                kse_indices[offset : offset + count] = req_to_token[
+                    req_idx, :count
+                ].to(torch.int64)
+            else:
+                n_pages = int(result.valid_lengths[i].item())
+                pages = result.selected_indices[i, :n_pages].long()
+                positions = (
+                    pages.unsqueeze(1) * page_size + offsets_range
+                ).reshape(-1)
+                valid = positions < sl
+                valid_pos = positions[valid]
+                count = valid_pos.shape[0]
+                kse_indices[offset : offset + count] = req_to_token[
+                    req_idx, valid_pos
+                ].to(torch.int64)
+
+            kse_indptr[i + 1] = offset + count
+            offset += count
+
+        dense_indptr = attn_backend.kv_indptr
+        dense_indices = attn_backend.cuda_graph_kv_indices
+        for i in range(actual_bs, bs):
+            d_start = int(dense_indptr[i].item())
+            d_end = int(dense_indptr[i + 1].item())
+            count = d_end - d_start
+            safe = min(count, kse_indices.shape[0] - offset)
+            if safe > 0:
+                kse_indices[offset : offset + safe] = dense_indices[
+                    d_start : d_start + safe
+                ]
+            kse_indptr[i + 1] = offset + max(safe, 0)
+            offset += max(safe, 0)
+
+        sparse_lens = kse_indptr[1 : bs + 1] - kse_indptr[:bs]
+        attn_backend.get_num_kv_splits(kse_splits[:bs], sparse_lens)
 
     def _prepare_uniform_cg_flashinfer(
         self,
@@ -1330,77 +1556,6 @@ class KSEController:
             other_indptr[: bs + 1] = buf_indptr[: bs + 1]
             safe = min(total, other_indices.shape[0])
             other_indices[:safe] = buf_indices[:safe]
-
-
-
-    def _prepare_chunkkv_cg_triton(
-        self,
-        forward_batch: ForwardBatch,
-        attn_backend: Any,
-        bs: int,
-    ) -> None:
-        """Fill shared KSE CG buffers for ChunkKV on Triton (same indices all layers)."""
-        actual_bs = min(bs, forward_batch.batch_size)
-        page_size = self.config.page_size
-
-        result = self.policy.select(
-            query=None,
-            layer_id=-1,
-            req_pool_indices=forward_batch.req_pool_indices[:actual_bs],
-            seq_lens=forward_batch.seq_lens[:actual_bs],
-            forward_batch=forward_batch,
-        )
-
-        req_to_token = self.req_to_token_pool.req_to_token
-        kse_indptr = attn_backend.kse_kv_indptr
-        kse_indices = attn_backend.cuda_graph_kse_kv_indices
-        kse_splits = attn_backend.cuda_graph_kse_num_kv_splits
-        offsets_range = torch.arange(page_size, device=self.policy.device)
-
-        kse_indptr[0] = 0
-        offset = 0
-
-        for i in range(actual_bs):
-            req_idx = forward_batch.req_pool_indices[i]
-            sl = int(forward_batch.seq_lens[i].item())
-
-            if not result.sparse_mask[i]:
-                count = sl
-                kse_indices[offset : offset + count] = req_to_token[
-                    req_idx, :count
-                ].to(torch.int64)
-            else:
-                n_pages = int(result.valid_lengths[i].item())
-                pages = result.selected_indices[i, :n_pages].long()
-                positions = (
-                    pages.unsqueeze(1) * page_size + offsets_range
-                ).reshape(-1)
-                valid = positions < sl
-                valid_pos = positions[valid]
-                count = valid_pos.shape[0]
-                kse_indices[offset : offset + count] = req_to_token[
-                    req_idx, valid_pos
-                ].to(torch.int64)
-
-            kse_indptr[i + 1] = offset + count
-            offset += count
-
-        dense_indptr = attn_backend.kv_indptr
-        dense_indices = attn_backend.cuda_graph_kv_indices
-        for i in range(actual_bs, bs):
-            d_start = int(dense_indptr[i].item())
-            d_end = int(dense_indptr[i + 1].item())
-            count = d_end - d_start
-            safe = min(count, kse_indices.shape[0] - offset)
-            if safe > 0:
-                kse_indices[offset : offset + safe] = dense_indices[
-                    d_start : d_start + safe
-                ]
-            kse_indptr[i + 1] = offset + max(safe, 0)
-            offset += max(safe, 0)
-
-        sparse_lens = kse_indptr[1 : bs + 1] - kse_indptr[:bs]
-        attn_backend.get_num_kv_splits(kse_splits[:bs], sparse_lens)
 
     def _prepare_uniform_cg_fa3(
         self,
