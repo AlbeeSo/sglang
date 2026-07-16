@@ -30,7 +30,7 @@ from sglang.srt.layers.kse.registry import register_policy
 from sglang.srt.layers.kse.types import (
     Frequency,
     Granularity,
-
+    RetentionPolicy,
     SelectionResult,
 )
 
@@ -114,6 +114,55 @@ class ChunkKVPolicy(SparsityPolicy):
             self._layers_scored.pop(req_key, None)
             self._eviction_done.discard(req_key)
 
+    def retention_policy(self) -> RetentionPolicy:
+        return RetentionPolicy.EVICT
+
+    def eviction_candidates(
+        self,
+        req_pool_indices: torch.Tensor,
+        seq_lens: torch.Tensor,
+        forward_batch: "ForwardBatch",
+    ) -> Optional[list]:
+        page_size = self.page_size
+        candidates = []
+        for i in range(req_pool_indices.shape[0]):
+            req_key = int(req_pool_indices[i].item())
+            if req_key in self._eviction_done:
+                candidates.append(None)
+                continue
+            if req_key not in self._base_page_indices:
+                candidates.append(None)
+                continue
+            sl = int(seq_lens[i].item())
+            total_pages = (sl + page_size - 1) // page_size
+            selected_pages = set(self._base_page_indices[req_key])
+            evicted_tokens = []
+            for p in range(total_pages):
+                if p not in selected_pages:
+                    start = p * page_size
+                    end = min(start + page_size, sl)
+                    evicted_tokens.extend(range(start, end))
+            if evicted_tokens:
+                candidates.append(
+                    torch.tensor(evicted_tokens, dtype=torch.int64, device=self.device)
+                )
+            else:
+                candidates.append(None)
+        return candidates
+
+    def on_compress_complete(
+        self,
+        req_pool_idx: int,
+        new_committed_len: int,
+        num_base_pages: int,
+    ) -> None:
+        self._base_page_indices[req_pool_idx] = list(range(num_base_pages))
+        self._prefill_num_pages[req_pool_idx] = num_base_pages
+        self._eviction_done.add(req_pool_idx)
+
+    def capture_extend_query(
+        self, layer_id: int, q: torch.Tensor, forward_batch: ForwardBatch
+    ) -> None:
         """Save the last obs_window queries from extend for chunk scoring.
 
         Called from the attention backend's forward() extend path.

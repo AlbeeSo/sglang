@@ -434,6 +434,10 @@ class SchedulerOutputProcessorMixin:
                 self.decode_offload_manager.offload_kv_cache(req)
 
             if req.finished():
+                kse_ctrl = getattr(self.tp_worker.model_runner, "kse_controller", None)
+                if kse_ctrl is not None:
+                    kse_ctrl.on_request_end(req)
+
                 # delete feature to save memory
                 if req.multimodal_inputs is not None:
                     for mm_item in req.multimodal_inputs.mm_items:
@@ -514,6 +518,11 @@ class SchedulerOutputProcessorMixin:
 
         self.stream_output(batch.reqs, batch.return_logprob)
         self.token_to_kv_pool_allocator.free_group_end()
+
+        if result.eviction_hints:
+            if not hasattr(self, "_pending_compactions"):
+                self._pending_compactions = []
+            self._pending_compactions.extend(result.eviction_hints)
 
         self.forward_ct_decode = (self.forward_ct_decode + 1) % (1 << 30)
         self.report_decode_stats(

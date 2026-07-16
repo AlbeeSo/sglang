@@ -288,6 +288,7 @@ class Scheduler(
     ):
         self.is_initializing = True
         self.init_soft_watchdog(server_args)
+        self._pending_compactions: list = []
 
         # Parse args
         self.server_args = server_args
@@ -945,6 +946,12 @@ class Scheduler(
                     else torch.float32
                 ),
                 custom_mem_pool=self.token_to_kv_pool_allocator.get_kvcache().maybe_get_custom_mem_pool(),
+                enable_kse=self.server_args.enable_kse,
+                kse_max_pages=(
+                    self.max_total_num_tokens // self.server_args.kse_page_size
+                    if self.server_args.enable_kse
+                    else 0
+                ),
             )
 
             # The decode requests polling kv cache
@@ -1000,6 +1007,12 @@ class Scheduler(
                     else torch.float32
                 ),
                 custom_mem_pool=self.token_to_kv_pool_allocator.get_kvcache().maybe_get_custom_mem_pool(),
+                enable_kse=self.server_args.enable_kse,
+                kse_max_pages=(
+                    self.max_total_num_tokens // self.server_args.kse_page_size
+                    if self.server_args.enable_kse
+                    else 0
+                ),
             )
 
             self.disagg_prefill_bootstrap_queue = PrefillBootstrapQueue(
@@ -2021,7 +2034,85 @@ class Scheduler(
     def stash_chunked_request(self, req: Req):
         self.tree_cache.cache_unfinished_req(req, chunked=True)
 
+    def _kse_notify_finished_reqs(self, batch: "ScheduleBatch") -> None:
+        """Notify KSE controller of finished requests before filter_batch removes them."""
+        kse_ctrl = getattr(self.tp_worker.model_runner, "kse_controller", None)
+        if kse_ctrl is None:
+            return
+        for req in batch.reqs:
+            if req.finished():
+                kse_ctrl.on_request_end(req)
+
+    def _process_pending_compactions(self) -> None:
+        """Execute deferred KSE evictions/compactions at the start of the event loop."""
+        if not self._pending_compactions:
+            return
+        hints = self._pending_compactions
+        self._pending_compactions = []
+
+        req_to_token = self.req_to_token_pool.req_to_token
+        kse_ctrl = getattr(self.tp_worker.model_runner, "kse_controller", None)
+
+        for hint in hints:
+            req_pool_idx = hint.req_pool_idx
+            evicted_pos = hint.evicted_positions
+
+            req = None
+            for r in self.running_batch.reqs:
+                if r.req_pool_idx == req_pool_idx:
+                    req = r
+                    break
+            if req is None:
+                continue
+
+            if req.rid != hint.rid:
+                continue
+
+            if evicted_pos.max().item() >= req.kv_committed_len:
+                logger.info(
+                    "KSE eviction skipped: req_pool_idx=%d, hint positions exceed committed_len=%d",
+                    req_pool_idx,
+                    req.kv_committed_len,
+                )
+                continue
+
+            phys_indices = req_to_token[req_pool_idx, evicted_pos].clone()
+            self.token_to_kv_pool_allocator.free(phys_indices)
+
+            old_committed = req.kv_committed_len
+            all_positions = set(range(old_committed))
+            evicted_set = set(evicted_pos.tolist())
+            selected_positions = sorted(all_positions - evicted_set)
+            new_len = len(selected_positions)
+
+            if selected_positions:
+                selected_pos_t = torch.tensor(
+                    selected_positions, dtype=torch.int64, device="cpu"
+                )
+                selected_phys = req_to_token[req_pool_idx, selected_pos_t].clone()
+                req_to_token[req_pool_idx, :new_len] = selected_phys
+                req_to_token[req_pool_idx, new_len:old_committed] = 0
+
+            req.kv_committed_len = new_len
+            req.kv_allocated_len = new_len
+
+            if kse_ctrl is not None and hint.compact:
+                page_size = kse_ctrl.config.page_size
+                num_base_pages = new_len // page_size
+                kse_ctrl.policy.on_compress_complete(
+                    req_pool_idx, new_len, num_base_pages
+                )
+
+            logger.info(
+                "KSE eviction: req_pool_idx=%d, %d -> %d tokens (%d freed)",
+                req_pool_idx,
+                old_committed,
+                new_len,
+                hint.evicted_count,
+            )
+
     def get_next_batch_to_run(self) -> Optional[ScheduleBatch]:
+        self._process_pending_compactions()
         self._abort_on_waiting_timeout()
         self._abort_on_running_timeout()
         if self.dllm_config is not None:
@@ -2050,6 +2141,8 @@ class Scheduler(
             if self.dllm_config is not None and self.last_batch.reqs:
                 chunked_req_to_exclude.update(self.last_batch.reqs)
 
+            # Notify KSE of finished requests before removing them
+            self._kse_notify_finished_reqs(self.last_batch)
             # Filter batch
             last_bs = self.last_batch.batch_size()
             self.last_batch.filter_batch(
@@ -2072,6 +2165,7 @@ class Scheduler(
         # Runs outside the last_batch block so stale requests are cleaned
         # even when no new batches arrive (e.g. traffic stops).
         if self.running_batch.is_prefill_only:
+            self._kse_notify_finished_reqs(self.running_batch)
             self.running_batch.filter_batch()
 
         if self.dllm_config is not None:

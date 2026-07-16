@@ -11,6 +11,7 @@ from sglang.srt.layers.kse.base_adapter import MetadataAdapter
 from sglang.srt.layers.kse.base_policy import SparsityPolicy
 from sglang.srt.layers.kse.config import KSEConfig
 from sglang.srt.layers.kse.types import (
+    EvictionHint,
     Frequency,
     Granularity,
     RetentionPolicy,
@@ -98,6 +99,8 @@ class KSEController:
             policy, config.backend_name, config
         )
         self._validate_partial_layer_eviction(policy, config, token_to_kv_pool)
+
+        self._pending_eviction_hints: list = []
 
         self._cached_result: Optional[SelectionResult] = None
         self._cached_step: int = -1
@@ -380,6 +383,39 @@ class KSEController:
             self._has_cached_queries = True
             self._cg_step_counter += 1
             self._cached_cg_stacked = None
+
+    # ---- eviction hint pipeline -------------------------------------------
+
+    def _generate_eviction_hints(self, forward_batch: ForwardBatch) -> None:
+        """Ask the policy for eviction candidates and queue hints."""
+        retention = self.policy.retention_policy()
+        if retention == RetentionPolicy.MASK:
+            return
+        candidates = self.policy.eviction_candidates(
+            forward_batch.req_pool_indices,
+            forward_batch.seq_lens,
+            forward_batch,
+        )
+        if candidates is None:
+            return
+        compact = True
+        for i, cand in enumerate(candidates):
+            if cand is not None and len(cand) > 0:
+                self._pending_eviction_hints.append(
+                    EvictionHint(
+                        req_pool_idx=int(forward_batch.req_pool_indices[i].item()),
+                        rid=forward_batch.rids[i],
+                        evicted_positions=cand,
+                        evicted_count=len(cand),
+                        compact=compact,
+                    )
+                )
+
+    def pop_eviction_hints(self) -> list:
+        """Return and clear pending eviction hints (called by scheduler)."""
+        hints = self._pending_eviction_hints
+        self._pending_eviction_hints = []
+        return hints
 
     # ---- batch pre-computation -------------------------------------------
 

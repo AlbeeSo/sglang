@@ -37,6 +37,17 @@ class RetentionPolicy(Enum):
 
 
 @dataclass
+class EvictionHint:
+    """Eviction request produced by KSEController, consumed by the scheduler."""
+
+    req_pool_idx: int
+    rid: str
+    evicted_positions: torch.Tensor
+    evicted_count: int
+    compact: bool = True
+
+
+@dataclass
 class SelectionResult:
     """Output of ``SparsityPolicy.select()``.
 

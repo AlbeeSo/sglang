@@ -281,7 +281,7 @@ class ModelRunnerOutput:
     logits_output: Union[LogitsProcessorOutput, PPProxyTensors]
     can_run_graph: bool
     expert_distribution_metrics: Optional[ExpertDistributionMetrics] = None
-
+    eviction_hints: Optional[list] = None
 
 
 class ModelRunner(ModelRunnerKVCacheMixin):
@@ -1891,7 +1891,35 @@ class ModelRunner(ModelRunnerKVCacheMixin):
             retention.value,
         )
 
+        if retention == RetentionPolicy.SWAP:
+            self._init_kse_swap_in(server_args)
 
+    def _init_kse_swap_in(self, server_args) -> None:
+        """Initialize CPU swap-in mode for KSE."""
+        from sglang.srt.layers.kse.host_kv_manager import HostKVManager
+
+        host_max_tokens = 32768
+        host_kv = HostKVManager(
+            max_tokens=host_max_tokens,
+            num_layers=self.token_to_kv_pool.layer_num,
+            num_kv_heads=self.token_to_kv_pool.head_num,
+            head_dim=self.token_to_kv_pool.head_dim,
+            dtype=self.token_to_kv_pool.store_dtype,
+        )
+
+        if server_args.kse_dense_layers > 0:
+            buffer_size = 32768
+        else:
+            buffer_size = 16384
+
+        device_buffer_slots = self.token_to_kv_pool_allocator.alloc(buffer_size)
+        if device_buffer_slots is None:
+            raise RuntimeError(
+                f"KSE swap-in: failed to allocate {buffer_size} device buffer slots"
+            )
+        self.kse_controller.init_swap_in(
+            host_kv, device_buffer_slots, self.token_to_kv_pool_allocator
+        )
 
     def kernel_warmup(self):
         """
@@ -2652,14 +2680,18 @@ class ModelRunner(ModelRunnerKVCacheMixin):
                 pp_proxy_tensors=pp_proxy_tensors,
             )
             # KSE: update policy state after CG forward
+            eviction_hints = None
             if (
                 self.kse_controller is not None
                 and forward_batch.forward_mode.is_decode()
             ):
                 self.kse_controller.after_cuda_graph_forward(forward_batch)
+                self.kse_controller._generate_eviction_hints(forward_batch)
+                eviction_hints = self.kse_controller.pop_eviction_hints() or None
             return ModelRunnerOutput(
                 logits_output=ret,
                 can_run_graph=can_run_graph,
+                eviction_hints=eviction_hints,
             )
 
         # For MLP sync
@@ -2715,9 +2747,18 @@ class ModelRunner(ModelRunnerKVCacheMixin):
         ):
             forward_batch.post_forward_mlp_sync_batch(ret)
 
+        eviction_hints = None
+        if (
+            self.kse_controller is not None
+            and forward_batch.forward_mode.is_decode()
+        ):
+            self.kse_controller._generate_eviction_hints(forward_batch)
+            eviction_hints = self.kse_controller.pop_eviction_hints() or None
+
         return ModelRunnerOutput(
             logits_output=ret,
             can_run_graph=can_run_graph,
+            eviction_hints=eviction_hints,
         )
 
     def _preprocess_logits(

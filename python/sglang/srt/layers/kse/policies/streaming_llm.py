@@ -30,6 +30,7 @@ from sglang.srt.layers.kse.registry import register_policy
 from sglang.srt.layers.kse.types import (
     Frequency,
     Granularity,
+    RetentionPolicy,
     SelectionResult,
 )
 
@@ -110,4 +111,25 @@ class StreamingLLMPolicy(SparsityPolicy):
             sparse_mask=torch.tensor(sparse_flags, dtype=torch.bool, device=self.device),
         )
 
+    def retention_policy(self) -> RetentionPolicy:
+        return RetentionPolicy.EVICT
 
+    def eviction_candidates(
+        self,
+        req_pool_indices: torch.Tensor,
+        seq_lens: torch.Tensor,
+        forward_batch: "ForwardBatch",
+    ) -> Optional[list]:
+        keep_count = self.num_sink_tokens + self.window_size
+        candidates = []
+        for i in range(req_pool_indices.shape[0]):
+            sl = int(seq_lens[i].item())
+            if sl <= keep_count:
+                candidates.append(None)
+            else:
+                candidates.append(
+                    torch.tensor(
+                        [self.num_sink_tokens], dtype=torch.int64, device=self.device
+                    )
+                )
+        return candidates

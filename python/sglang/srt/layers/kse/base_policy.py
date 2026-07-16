@@ -109,3 +109,20 @@ class SparsityPolicy(ABC):
     def retention_policy(self) -> RetentionPolicy:
         """What should happen to non-selected KV entries."""
         return RetentionPolicy.MASK
+
+    def eviction_candidates(
+        self,
+        req_pool_indices: torch.Tensor,
+        seq_lens: torch.Tensor,
+        forward_batch: ForwardBatch,
+    ) -> Optional[list]:
+        """Return per-request lists of logical positions to evict, or None."""
+        return None
+
+    def on_compress_complete(
+        self,
+        req_pool_idx: int,
+        new_committed_len: int,
+        num_base_pages: int,
+    ) -> None:
+        """Called after scheduler compacts req_to_token for this request."""
