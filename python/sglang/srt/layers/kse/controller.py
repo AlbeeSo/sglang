@@ -436,6 +436,12 @@ class KSEController:
         """
         self._init_layer_ids()
 
+        use_flashinfer_wrappers = hasattr(attn_backend, "quest_kse_wrappers")
+        if use_flashinfer_wrappers:
+            return self._prepare_cuda_graph_replay_flashinfer(
+                forward_batch, attn_backend, bs
+            )
+
         full_indptr = attn_backend.kv_indptr
         full_indices = attn_backend.cuda_graph_kv_indices
 
@@ -666,6 +672,204 @@ class KSEController:
                 filled_lens,
             )
 
+
+    # ------------------------------------------------------------------
+    # FlashInfer CG replay
+    # ------------------------------------------------------------------
+
+    def _prepare_cuda_graph_replay_flashinfer(
+        self,
+        forward_batch: ForwardBatch,
+        attn_backend: Any,
+        bs: int,
+    ) -> None:
+        """FlashInfer CG replay: fill per-layer CSR buffers + fast_decode_plan."""
+        full_indptr = attn_backend.kv_indptr[0]
+        full_indices = attn_backend.cuda_graph_kv_indices[0]
+
+        if not self._has_cached_queries or not self._cached_queries:
+            self._fill_full_attention_bufs_flashinfer(
+                attn_backend, full_indptr, full_indices, bs
+            )
+            return
+
+        first_q = next(iter(self._cached_queries.values()))
+        actual_bs = first_q.shape[0]
+        actual_bs = min(actual_bs, forward_batch.batch_size, bs)
+
+        results = self.policy.select_all_layers(
+            self._cached_queries,
+            self._batch_layer_ids,
+            forward_batch.req_pool_indices[:actual_bs],
+            forward_batch.seq_lens[:actual_bs],
+            forward_batch,
+        )
+
+        first_result = results[self._batch_layer_ids[0]]
+        if not first_result.sparse_mask.any():
+            self._fill_full_attention_bufs_flashinfer(
+                attn_backend, full_indptr, full_indices, bs
+            )
+            return
+
+        self._fill_sparse_bufs_flashinfer(
+            attn_backend, results, forward_batch,
+            full_indptr, full_indices, bs, actual_bs,
+        )
+
+        self._step_precomputed = True
+
+    def _fill_full_attention_bufs_flashinfer(
+        self,
+        attn_backend: Any,
+        full_indptr: "torch.Tensor",
+        full_indices: "torch.Tensor",
+        bs: int,
+    ) -> None:
+        """Fill FlashInfer per-layer CG buffers with full-attention CSR data."""
+        total = int(full_indptr[bs].item())
+        for lid_idx in range(len(self._batch_layer_ids)):
+            buf_indptr = attn_backend.quest_kv_indptr_bufs[lid_idx]
+            buf_indices = attn_backend.quest_kv_indices_bufs[lid_idx]
+            buf_indptr[: bs + 1] = full_indptr[: bs + 1]
+            safe = min(total, buf_indices.shape[0])
+            buf_indices[:safe] = full_indices[:safe]
+        self._replan_flashinfer_wrappers(attn_backend, bs)
+        self._step_precomputed = True
+
+    def _fill_sparse_bufs_flashinfer(
+        self,
+        attn_backend: Any,
+        results: dict,
+        forward_batch: "ForwardBatch",
+        full_indptr: "torch.Tensor",
+        full_indices: "torch.Tensor",
+        bs: int,
+        actual_bs: int,
+    ) -> None:
+        """Fill FlashInfer per-layer CG buffers from sparse SelectionResults."""
+        import torch
+
+        page_size = self.config.page_size
+        req_to_token = forward_batch.req_to_token_pool.req_to_token
+        req_pool_indices = forward_batch.req_pool_indices[:actual_bs]
+        seq_lens = forward_batch.seq_lens[:actual_bs]
+        max_req_slots = req_to_token.shape[1]
+        device = full_indptr.device
+
+        page_offsets = torch.arange(page_size, device=device)
+
+        for lid_idx, lid in enumerate(self._batch_layer_ids):
+            buf_indptr = attn_backend.quest_kv_indptr_bufs[lid_idx]
+            buf_indices = attn_backend.quest_kv_indices_bufs[lid_idx]
+
+            if lid not in results:
+                buf_indptr[: bs + 1] = full_indptr[: bs + 1]
+                safe = min(int(full_indptr[bs].item()), buf_indices.shape[0])
+                buf_indices[:safe] = full_indices[:safe]
+                continue
+
+            result = results[lid]
+            sel = result.selected_indices[:actual_bs]
+            vlen = result.valid_lengths[:actual_bs]
+            sparse_mask = result.sparse_mask[:actual_bs]
+
+            max_sel = sel.shape[1]
+            total_slots = max_sel * page_size
+
+            page_starts = sel.long() * page_size
+            token_positions = (
+                page_starts.unsqueeze(2)
+                + page_offsets.unsqueeze(0).unsqueeze(0)
+            ).reshape(actual_bs, total_slots)
+
+            page_valid = (
+                torch.arange(max_sel, device=device).unsqueeze(0)
+                < vlen.unsqueeze(1)
+            )
+            page_valid_expanded = (
+                page_valid.unsqueeze(2)
+                .expand(-1, -1, page_size)
+                .reshape(actual_bs, total_slots)
+            )
+            token_valid = token_positions < seq_lens.unsqueeze(1)
+            valid_mask = page_valid_expanded & token_valid
+
+            sparse_counts = valid_mask.sum(dim=1)
+            dense_counts = full_indptr[1 : actual_bs + 1] - full_indptr[:actual_bs]
+            token_counts = torch.where(sparse_mask, sparse_counts, dense_counts)
+
+            buf_indptr[0] = 0
+            buf_indptr[1 : actual_bs + 1] = torch.cumsum(token_counts, dim=0)
+
+            safe_positions = token_positions.clamp(min=0, max=max_req_slots - 1)
+            req_idx_expanded = req_pool_indices.unsqueeze(1).expand(
+                -1, total_slots
+            )
+            all_phys = req_to_token[req_idx_expanded, safe_positions]
+
+            for i in range(actual_bs):
+                out_start = int(buf_indptr[i].item())
+                count = int(token_counts[i].item())
+                if count == 0:
+                    continue
+                if not sparse_mask[i]:
+                    d_start = int(full_indptr[i].item())
+                    buf_indices[out_start : out_start + count] = (
+                        full_indices[d_start : d_start + count]
+                    )
+                else:
+                    phys = all_phys[i][valid_mask[i]]
+                    buf_indices[out_start : out_start + count] = phys.to(
+                        buf_indices.dtype
+                    )[:count]
+
+            if actual_bs < bs:
+                buf_indptr[actual_bs + 1 : bs + 1] = full_indptr[
+                    actual_bs + 1 : bs + 1
+                ]
+                pad_start = int(buf_indptr[actual_bs].item())
+                pad_end = int(full_indptr[bs].item())
+                pad_len = pad_end - pad_start
+                if pad_len > 0:
+                    safe_pad = min(pad_len, buf_indices.shape[0] - pad_start)
+                    if safe_pad > 0:
+                        full_pad_start = int(full_indptr[actual_bs].item())
+                        buf_indices[
+                            pad_start : pad_start + safe_pad
+                        ] = full_indices[
+                            full_pad_start : full_pad_start + safe_pad
+                        ]
+
+        self._replan_flashinfer_wrappers(attn_backend, bs)
+
+    def _replan_flashinfer_wrappers(
+        self,
+        attn_backend: Any,
+        bs: int,
+    ) -> None:
+        """Call fast_decode_plan on each per-layer wrapper after buffer fill."""
+        wrappers_dict = getattr(attn_backend, "quest_kse_wrappers", None)
+        if wrappers_dict is None:
+            return
+        wrappers = wrappers_dict.get(bs)
+        if wrappers is None:
+            return
+        params = attn_backend.quest_plan_params
+        for lid_idx in range(len(self._batch_layer_ids)):
+            w = wrappers[lid_idx]
+            w.begin_forward(
+                attn_backend.quest_kv_indptr_bufs[lid_idx][: bs + 1],
+                attn_backend.quest_kv_indices_bufs[lid_idx],
+                attn_backend.kv_last_page_len[:bs],
+                params["num_qo_heads"],
+                params["num_kv_heads"],
+                params["head_dim"],
+                params["page_size"],
+                data_type=params["data_type"],
+                q_data_type=params["q_data_type"],
+            )
+
     def _measure_page_diff(self, fresh_results: dict) -> None:
         """Compare fresh page selection to cached selection for diff tracking."""
         cached = self._cached_cg_selections
@@ -710,8 +914,219 @@ class KSEController:
         attn_backend: Any,
         bs: int,
     ) -> None:
-        """CG replay for uniform policies (ChunkKV, StreamingLLM)."""
-        pass
+        """CG replay for uniform policies (ChunkKV, StreamingLLM) on all backends."""
+        self._init_layer_ids()
+        use_flashinfer = hasattr(attn_backend, "quest_kse_wrappers")
+        if use_flashinfer:
+            return self._prepare_uniform_cg_flashinfer(
+                forward_batch, attn_backend, bs
+            )
+
+    def _prepare_uniform_cg_flashinfer(
+        self,
+        forward_batch: ForwardBatch,
+        attn_backend: Any,
+        bs: int,
+    ) -> None:
+        """FlashInfer CG for uniform policies (ChunkKV, StreamingLLM)."""
+        full_indptr = attn_backend.kv_indptr[0]
+        full_indices = attn_backend.cuda_graph_kv_indices[0]
+        actual_bs = min(bs, forward_batch.batch_size)
+
+        result = self.policy.select(
+            query=None,
+            layer_id=-1,
+            req_pool_indices=forward_batch.req_pool_indices[:actual_bs],
+            seq_lens=forward_batch.seq_lens[:actual_bs],
+            forward_batch=forward_batch,
+        )
+
+        if not result.sparse_mask.any():
+            self._fill_full_attention_bufs_flashinfer(
+                attn_backend, full_indptr, full_indices, bs
+            )
+            return
+
+        use_kernel = (
+            quest_csr_fill_triton is not None
+            and hasattr(attn_backend, "quest_kv_indptr_flat")
+            and self.policy.granularity() == Granularity.PAGE
+        )
+
+        if use_kernel:
+            self._prepare_uniform_cg_flashinfer_kernel(
+                forward_batch, attn_backend, bs, actual_bs,
+                result, full_indptr, full_indices,
+            )
+        else:
+            self._prepare_uniform_cg_flashinfer_fallback(
+                forward_batch, attn_backend, bs, actual_bs,
+                result, full_indptr, full_indices,
+            )
+
+        self._replan_flashinfer_wrappers(attn_backend, bs)
+        self._step_precomputed = True
+
+    def _prepare_uniform_cg_flashinfer_kernel(
+        self,
+        forward_batch: ForwardBatch,
+        attn_backend: Any,
+        bs: int,
+        actual_bs: int,
+        result,
+        full_indptr: torch.Tensor,
+        full_indices: torch.Tensor,
+    ) -> None:
+        """Kernel path: reuse quest_csr_fill_triton for FlashInfer CSR fill."""
+        num_layers = len(self._batch_layer_ids)
+        sel = result.selected_indices[:actual_bs]
+        vlen = result.valid_lengths[:actual_bs]
+        sparse_mask = result.sparse_mask[:actual_bs]
+
+        all_indices = sel.unsqueeze(0).expand(num_layers, -1, -1).contiguous()
+        all_valid_lengths = vlen.unsqueeze(0).expand(num_layers, -1).contiguous()
+
+        if actual_bs < bs:
+            full_sparse_mask = torch.zeros(
+                bs, dtype=torch.bool, device=sparse_mask.device
+            )
+            full_sparse_mask[:actual_bs] = sparse_mask
+        else:
+            full_sparse_mask = sparse_mask
+
+        quest_csr_fill_triton[(num_layers,)](
+            all_indices,
+            all_valid_lengths,
+            full_sparse_mask,
+            forward_batch.req_to_token_pool.req_to_token,
+            forward_batch.req_pool_indices,
+            forward_batch.seq_lens,
+            attn_backend.quest_kv_indptr_flat,
+            attn_backend.quest_kv_indices_flat,
+            full_indptr,
+            full_indices,
+            req_to_token_stride=forward_batch.req_to_token_pool.req_to_token.stride(0),
+            sel_stride_0=all_indices.stride(0),
+            sel_stride_1=all_indices.stride(1),
+            vl_stride=all_valid_lengths.stride(0),
+            indptr_stride=attn_backend.quest_kv_indptr_flat.stride(0),
+            indices_stride=attn_backend.quest_kv_indices_flat.stride(0),
+            num_reqs=bs,
+            page_size=self.config.page_size,
+        )
+
+    def _prepare_uniform_cg_flashinfer_fallback(
+        self,
+        forward_batch: ForwardBatch,
+        attn_backend: Any,
+        bs: int,
+        actual_bs: int,
+        result,
+        full_indptr: torch.Tensor,
+        full_indices: torch.Tensor,
+    ) -> None:
+        """Python fallback for FlashInfer CSR fill."""
+        buf_indptr = attn_backend.quest_kv_indptr_bufs[0]
+        buf_indices = attn_backend.quest_kv_indices_bufs[0]
+
+        page_size = self.config.page_size
+        req_to_token = forward_batch.req_to_token_pool.req_to_token
+        req_pool_indices = forward_batch.req_pool_indices[:actual_bs]
+        seq_lens = forward_batch.seq_lens[:actual_bs]
+        device = full_indptr.device
+        is_page = self.policy.granularity() == Granularity.PAGE
+
+        if is_page:
+            sel = result.selected_indices[:actual_bs]
+            vlen = result.valid_lengths[:actual_bs]
+            sparse_mask = result.sparse_mask[:actual_bs]
+            max_sel = sel.shape[1]
+            page_offsets = torch.arange(page_size, device=device)
+            total_slots = max_sel * page_size
+            page_starts = sel.long() * page_size
+            token_positions = (
+                page_starts.unsqueeze(2)
+                + page_offsets.unsqueeze(0).unsqueeze(0)
+            ).reshape(actual_bs, total_slots)
+            page_valid = (
+                torch.arange(max_sel, device=device).unsqueeze(0)
+                < vlen.unsqueeze(1)
+            )
+            page_valid_expanded = (
+                page_valid.unsqueeze(2)
+                .expand(-1, -1, page_size)
+                .reshape(actual_bs, total_slots)
+            )
+            token_valid = token_positions < seq_lens.unsqueeze(1)
+            valid_mask = page_valid_expanded & token_valid
+            sparse_counts = valid_mask.sum(dim=1)
+        else:
+            sel = result.selected_indices[:actual_bs]
+            vlen = result.valid_lengths[:actual_bs]
+            sparse_mask = result.sparse_mask[:actual_bs]
+            max_sel = sel.shape[1]
+            token_positions = sel.long()
+            valid_mask = (
+                torch.arange(max_sel, device=device).unsqueeze(0)
+                < vlen.unsqueeze(1)
+            )
+            total_slots = max_sel
+            sparse_counts = vlen
+
+        dense_counts = full_indptr[1 : actual_bs + 1] - full_indptr[:actual_bs]
+        token_counts = torch.where(sparse_mask, sparse_counts, dense_counts)
+
+        buf_indptr[0] = 0
+        buf_indptr[1 : actual_bs + 1] = torch.cumsum(token_counts, dim=0)
+
+        max_req_slots = req_to_token.shape[1]
+        safe_positions = token_positions.clamp(min=0, max=max_req_slots - 1)
+        req_idx_expanded = req_pool_indices.unsqueeze(1).expand(
+            -1, total_slots
+        )
+        all_phys = req_to_token[req_idx_expanded, safe_positions]
+
+        for i in range(actual_bs):
+            out_start = int(buf_indptr[i].item())
+            count = int(token_counts[i].item())
+            if count == 0:
+                continue
+            if not sparse_mask[i]:
+                d_start = int(full_indptr[i].item())
+                buf_indices[out_start : out_start + count] = (
+                    full_indices[d_start : d_start + count]
+                )
+            else:
+                phys = all_phys[i][valid_mask[i]]
+                buf_indices[out_start : out_start + count] = phys.to(
+                    buf_indices.dtype
+                )[:count]
+
+        if actual_bs < bs:
+            buf_indptr[actual_bs + 1 : bs + 1] = full_indptr[
+                actual_bs + 1 : bs + 1
+            ]
+            pad_start = int(buf_indptr[actual_bs].item())
+            pad_end = int(full_indptr[bs].item())
+            pad_len = pad_end - pad_start
+            if pad_len > 0:
+                safe_pad = min(pad_len, buf_indices.shape[0] - pad_start)
+                if safe_pad > 0:
+                    full_pad_start = int(full_indptr[actual_bs].item())
+                    buf_indices[
+                        pad_start : pad_start + safe_pad
+                    ] = full_indices[
+                        full_pad_start : full_pad_start + safe_pad
+                    ]
+
+        total = int(buf_indptr[bs].item())
+        for lid_idx in range(1, len(self._batch_layer_ids)):
+            other_indptr = attn_backend.quest_kv_indptr_bufs[lid_idx]
+            other_indices = attn_backend.quest_kv_indices_bufs[lid_idx]
+            other_indptr[: bs + 1] = buf_indptr[: bs + 1]
+            safe = min(total, other_indices.shape[0])
+            other_indices[:safe] = buf_indices[:safe]
+
 
     def after_cuda_graph_forward(self, forward_batch: ForwardBatch) -> None:
         """Update bounding boxes after CUDA graph forward pass."""

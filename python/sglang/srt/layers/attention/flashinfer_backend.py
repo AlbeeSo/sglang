@@ -292,6 +292,21 @@ class FlashInferAttnBackend(AttentionBackend):
                 model_runner, self
             )  # for verify
         self.indices_updater_decode = FlashInferIndicesUpdaterDecode(model_runner, self)
+        self.enable_kse = model_runner.server_args.enable_kse
+        if self.enable_kse:
+            self.kse_policy = model_runner.server_args.kse_policy
+            self.kse_start_layer = model_runner.server_args.kse_start_layer
+            kse_end = model_runner.server_args.kse_end_layer
+            self.kse_end_layer = (
+                kse_end
+                if kse_end > 0
+                else model_runner.model_config.num_hidden_layers
+            )
+            self.kse_page_size = model_runner.server_args.kse_page_size
+            self.kse_budget_ratio = model_runner.server_args.kse_token_budget_ratio
+            self.kse_num_recent_pages = model_runner.server_args.kse_num_recent_pages
+            self.kse_num_sink_tokens = model_runner.server_args.kse_num_sink_tokens
+            self.kse_window_size = model_runner.server_args.kse_window_size
 
         # Other metadata
         self.forward_metadata: Union[PrefillMetadata, DecodeMetadata] = None
@@ -436,6 +451,9 @@ class FlashInferAttnBackend(AttentionBackend):
                 disable_split_kv=False,
             )
             self.forward_metadata = DecodeMetadata(self.decode_wrappers)
+            if self.enable_kse:
+                self.forward_metadata._kse_kv_indptr = self.indices_updater_decode.kv_indptr[0]
+                self.forward_metadata._kse_kv_indices = self.indices_updater_decode._last_kv_indices
         elif forward_batch.forward_mode.is_draft_extend():
             self.indices_updater_prefill.update(
                 forward_batch.req_pool_indices,
@@ -545,6 +563,66 @@ class FlashInferAttnBackend(AttentionBackend):
             self.cuda_graph_qk_indptr = [x.clone() for x in self.kv_indptr]
             self.cuda_graph_qo_indptr = [x.clone() for x in self.kv_indptr]
 
+        if self.enable_kse and self.kse_policy == "quest":
+            num_kse_layers = self.kse_end_layer - self.kse_start_layer
+            kse_max_pages = (
+                self.max_context_len + self.kse_page_size - 1
+            ) // self.kse_page_size
+            max_sparse_pages = min(
+                int(self.kse_budget_ratio * kse_max_pages)
+                + self.kse_num_recent_pages
+                + 1,
+                kse_max_pages,
+            )
+            max_sparse_tokens = max_sparse_pages * self.kse_page_size
+            per_layer_indices_size = max(max_bs * max_sparse_tokens, 1)
+            self.quest_kv_indptr_bufs = [
+                torch.zeros(max_bs + 1, dtype=torch.int32, device="cuda")
+                for _ in range(num_kse_layers)
+            ]
+            self.quest_kv_indices_bufs = [
+                torch.zeros(
+                    per_layer_indices_size, dtype=torch.int32, device="cuda"
+                )
+                for _ in range(num_kse_layers)
+            ]
+            self.quest_cg_max_bs = max_bs
+            self.quest_num_kse_layers = num_kse_layers
+            self.quest_per_layer_indices_size = per_layer_indices_size
+
+        if self.enable_kse and self.kse_policy in ("chunkkv", "streaming_llm"):
+            num_kse_layers = self.kse_end_layer - self.kse_start_layer
+            if self.kse_policy == "chunkkv":
+                kse_max_pages = (
+                    self.max_context_len + self.kse_page_size - 1
+                ) // self.kse_page_size
+                max_sparse_pages = min(
+                    int(self.kse_budget_ratio * kse_max_pages)
+                    + self.kse_num_recent_pages
+                    + 1,
+                    kse_max_pages,
+                )
+                max_sparse_tokens = max_sparse_pages * self.kse_page_size
+            else:
+                max_sparse_tokens = self.kse_num_sink_tokens + self.kse_window_size
+            per_layer_indices_size = max(max_bs * max_sparse_tokens, 1)
+            self.quest_kv_indptr_flat = torch.zeros(
+                num_kse_layers, max_bs + 1, dtype=torch.int32, device="cuda"
+            )
+            self.quest_kv_indices_flat = torch.zeros(
+                num_kse_layers, per_layer_indices_size,
+                dtype=torch.int32, device="cuda",
+            )
+            self.quest_kv_indptr_bufs = [
+                self.quest_kv_indptr_flat[i] for i in range(num_kse_layers)
+            ]
+            self.quest_kv_indices_bufs = [
+                self.quest_kv_indices_flat[i] for i in range(num_kse_layers)
+            ]
+            self.quest_cg_max_bs = max_bs
+            self.quest_num_kse_layers = num_kse_layers
+            self.quest_per_layer_indices_size = per_layer_indices_size
+
     def init_forward_metadata_capture_cuda_graph(
         self,
         bs: int,
@@ -590,6 +668,64 @@ class FlashInferAttnBackend(AttentionBackend):
                 decode_wrappers[i].begin_forward = partial(
                     fast_decode_plan, decode_wrappers[i]
                 )
+            if (
+                self.enable_kse
+                and hasattr(self, "quest_kv_indptr_bufs")
+                and spec_info is None
+            ):
+                if not hasattr(self, "quest_plan_params"):
+                    self.quest_plan_params = {
+                        "num_qo_heads": self.indices_updater_decode.num_qo_heads,
+                        "num_kv_heads": self.indices_updater_decode.num_kv_heads,
+                        "head_dim": self.indices_updater_decode.head_dim,
+                        "page_size": 1,
+                        "data_type": self.indices_updater_decode.data_type,
+                        "q_data_type": self.indices_updater_decode.q_data_type,
+                    }
+                    self.quest_kse_wrappers = {}
+                pp = self.quest_plan_params
+                kse_wrappers = []
+                for lid_idx in range(self.quest_num_kse_layers):
+                    w = BatchDecodeWithPagedKVCacheWrapper(
+                        self.workspace_buffer,
+                        "NHD",
+                        backend=self.decode_backend,
+                        use_cuda_graph=True,
+                        use_tensor_cores=self.decode_use_tensor_cores,
+                        paged_kv_indptr_buffer=self.quest_kv_indptr_bufs[
+                            lid_idx
+                        ][: num_tokens + 1],
+                        paged_kv_indices_buffer=self.quest_kv_indices_bufs[
+                            lid_idx
+                        ],
+                        paged_kv_last_page_len_buffer=self.kv_last_page_len[
+                            :num_tokens
+                        ],
+                    )
+                    self.quest_kv_indptr_bufs[lid_idx][
+                        1 : bs + 1
+                    ] = self.kv_indptr[0][1 : bs + 1]
+                    total = min(
+                        int(self.kv_indptr[0][bs].item()),
+                        self.quest_kv_indices_bufs[lid_idx].shape[0],
+                    )
+                    self.quest_kv_indices_bufs[lid_idx][
+                        :total
+                    ] = self.cuda_graph_kv_indices[0][:total]
+                    w.begin_forward(
+                        self.quest_kv_indptr_bufs[lid_idx][: bs + 1],
+                        self.quest_kv_indices_bufs[lid_idx],
+                        self.kv_last_page_len[:bs],
+                        pp["num_qo_heads"],
+                        pp["num_kv_heads"],
+                        pp["head_dim"],
+                        1,
+                        data_type=pp["data_type"],
+                        q_data_type=pp["q_data_type"],
+                    )
+                    w.begin_forward = partial(fast_decode_plan, w)
+                    kse_wrappers.append(w)
+                self.quest_kse_wrappers[bs] = kse_wrappers
         elif forward_mode.is_target_verify():
             prefill_wrappers = []
             for i in range(self.num_wrappers):
@@ -706,6 +842,16 @@ class FlashInferAttnBackend(AttentionBackend):
                 fixed_split_size=None,
                 disable_split_kv=self.disable_cuda_graph_kv_split,
             )
+            if self.enable_kse:
+                self.forward_metadata = DecodeMetadata(
+                    self.decode_cuda_graph_metadata[bs]
+                )
+                self.forward_metadata._kse_kv_indptr = (
+                    self.indices_updater_decode.kv_indptr[0]
+                )
+                self.forward_metadata._kse_kv_indices = (
+                    self.indices_updater_decode._last_kv_indices
+                )
         elif forward_mode.is_target_verify():
             self.indices_updater_prefill.update(
                 req_pool_indices[:bs],
@@ -874,6 +1020,15 @@ class FlashInferAttnBackend(AttentionBackend):
         decode_wrapper = self.forward_metadata.decode_wrappers[
             self._get_wrapper_idx(layer)
         ]
+        if (
+            self.enable_kse
+            and hasattr(self, "quest_kse_wrappers")
+            and self.kse_start_layer <= layer.layer_id < self.kse_end_layer
+        ):
+            bs_key = q.shape[0]
+            if bs_key in self.quest_kse_wrappers:
+                layer_idx = layer.layer_id - self.kse_start_layer
+                decode_wrapper = self.quest_kse_wrappers[bs_key][layer_idx]
         cache_loc = (
             forward_batch.out_cache_loc
             if not layer.is_cross_attention
@@ -1106,6 +1261,8 @@ class FlashInferIndicesUpdaterDecode:
         else:
             kv_indptr, kv_indices = spec_info.kv_indptr, spec_info.kv_indices
             bs = kv_indptr.shape[0] - 1
+
+        self._last_kv_indices = kv_indices
 
         if use_sliding_window_kv_pool:
             kv_last_index = kv_indptr[-1]
