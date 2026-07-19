@@ -196,7 +196,7 @@ class TritonAdapter(MetadataAdapter):
             return {}
 
         sparse_mask = first_result.sparse_mask
-        if sparse_mask.all() and bs == 1:
+        if sparse_mask.all():
             return self._apply_all_layers_stacked(
                 results, forward_batch, layer_ids
             )
@@ -210,10 +210,17 @@ class TritonAdapter(MetadataAdapter):
         forward_batch: "ForwardBatch",
         layer_ids: list,
     ) -> dict:
+        """Vectorized path for all-sparse batch (any bs).
+
+        Computes all layers × all requests in batch via GPU tensor ops,
+        avoiding per-request Python loops and .item() syncs.
+        """
         page_size = self.config.page_size
         req_to_token = forward_batch.req_to_token_pool.req_to_token
-        seq_len = forward_batch.seq_lens[0]
-        req_idx = forward_batch.req_pool_indices[0]
+        first_result = results[layer_ids[0]]
+        bs = first_result.selected_indices.shape[0]
+        seq_lens = forward_batch.seq_lens[:bs]
+        req_pool_indices = forward_batch.req_pool_indices[:bs]
         idx_dtype = self._dense_kv_indices.dtype
         indptr_dtype = self._dense_kv_indptr.dtype
         max_req_slots = req_to_token.shape[1]
@@ -227,59 +234,71 @@ class TritonAdapter(MetadataAdapter):
         )
         total_slots = max_sel_all * page_size
 
+        # Stack selections: [num_layers, bs, max_sel]
         stacked_sel = torch.zeros(
-            num_layers, max_sel_all, dtype=torch.int32, device=self.device
+            num_layers, bs, max_sel_all, dtype=torch.int32, device=self.device
         )
         stacked_vlen = torch.zeros(
-            num_layers, dtype=torch.int32, device=self.device
+            num_layers, bs, dtype=torch.int32, device=self.device
         )
         for i, lid in enumerate(layer_ids):
             r = results[lid]
             ms = r.selected_indices.shape[1]
-            stacked_sel[i, :ms] = r.selected_indices[0, :ms]
-            stacked_vlen[i] = r.valid_lengths[0]
+            stacked_sel[i, :, :ms] = r.selected_indices[:bs, :ms]
+            stacked_vlen[i, :] = r.valid_lengths[:bs]
 
+        # Expand pages to token positions: [num_layers, bs, total_slots]
         page_starts = stacked_sel.long() * page_size
         token_positions = (
-            page_starts.unsqueeze(2) + self._page_offsets.unsqueeze(0).unsqueeze(0)
-        ).reshape(num_layers, total_slots)
+            page_starts.unsqueeze(3)
+            + self._page_offsets.reshape(1, 1, 1, page_size)
+        ).reshape(num_layers, bs, total_slots)
 
+        # Validity mask: page within budget AND token within seq_len
         page_valid = (
-            torch.arange(max_sel_all, device=self.device).unsqueeze(0)
-            < stacked_vlen.unsqueeze(1)
+            torch.arange(max_sel_all, device=self.device).reshape(1, 1, max_sel_all)
+            < stacked_vlen.unsqueeze(2)
         )
         page_valid_exp = (
-            page_valid.unsqueeze(2)
-            .expand(-1, -1, page_size)
-            .reshape(num_layers, total_slots)
+            page_valid.unsqueeze(3)
+            .expand(-1, -1, -1, page_size)
+            .reshape(num_layers, bs, total_slots)
         )
-        token_valid = token_positions < seq_len
+        token_valid = token_positions < seq_lens.reshape(1, bs, 1)
         valid_mask = page_valid_exp & token_valid
 
+        # Gather physical indices: [num_layers, bs, total_slots]
         safe_positions = token_positions.clamp(min=0, max=max_req_slots - 1)
-        all_phys = req_to_token[req_idx, safe_positions]
+        req_idx_exp = req_pool_indices.reshape(1, bs, 1).expand(
+            num_layers, -1, total_slots
+        )
+        all_phys = req_to_token[req_idx_exp, safe_positions]
 
-        counts = valid_mask.sum(dim=1)
+        # Per-layer per-request token counts
+        counts = valid_mask.sum(dim=2)  # [num_layers, bs]
 
-        flat_phys = all_phys.reshape(-1)
-        flat_valid = valid_mask.reshape(-1)
-        all_selected = flat_phys[flat_valid].to(idx_dtype)
-
-        layer_ends_cpu = counts.cumsum(dim=0).cpu()
-
+        # Build per-layer CSR output
         all_kv = {}
-        offset = 0
+        # Single CPU sync for all layer counts
+        counts_cpu = counts.cpu()
+
         for i, lid in enumerate(layer_ids):
-            end = int(layer_ends_cpu[i].item())
-            count = end - offset
-            indptr_buf = self._get_indptr_buf(lid, 1, indptr_dtype)
-            indices_buf = self._get_indices_buf(lid, count, idx_dtype)
+            layer_counts = counts_cpu[i]  # [bs] on CPU
+            total_tokens = int(layer_counts.sum().item())
+
+            indptr_buf = self._get_indptr_buf(lid, bs, indptr_dtype)
+            indices_buf = self._get_indices_buf(lid, total_tokens, idx_dtype)
             indptr_buf[0] = 0
-            indptr_buf[1] = count
-            if count > 0:
-                indices_buf[:count] = all_selected[offset:end]
-            all_kv[lid] = (indptr_buf[:2], indices_buf)
-            offset = end
+            indptr_buf[1 : bs + 1] = counts[i].cumsum(dim=0).to(indptr_dtype)
+
+            if total_tokens > 0:
+                # Compact valid physical indices for all requests in this layer
+                layer_phys = all_phys[i]       # [bs, total_slots]
+                layer_valid = valid_mask[i]     # [bs, total_slots]
+                selected = layer_phys[layer_valid].to(idx_dtype)
+                indices_buf[:total_tokens] = selected
+
+            all_kv[lid] = (indptr_buf[: bs + 1], indices_buf)
 
         return all_kv
 

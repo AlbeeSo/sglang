@@ -1456,18 +1456,21 @@ class FlashAttentionBackend(AttentionBackend):
             )
             pages_per_sparse = self.kse_page_size // self.page_size
             max_sparse_backend_pages = max_sparse_kse_pages * pages_per_sparse
+            self.quest_page_table_flat = torch.zeros(
+                num_kse_layers,
+                max_bs,
+                max_sparse_backend_pages,
+                dtype=torch.int32,
+                device=self.device,
+            )
             self.quest_page_table_bufs = [
-                torch.zeros(
-                    max_bs,
-                    max_sparse_backend_pages,
-                    dtype=torch.int32,
-                    device=self.device,
-                )
-                for _ in range(num_kse_layers)
+                self.quest_page_table_flat[i] for i in range(num_kse_layers)
             ]
+            self.quest_cache_seqlens_flat = torch.zeros(
+                num_kse_layers, max_bs, dtype=torch.int32, device=self.device
+            )
             self.quest_cache_seqlens_bufs = [
-                torch.zeros(max_bs, dtype=torch.int32, device=self.device)
-                for _ in range(num_kse_layers)
+                self.quest_cache_seqlens_flat[i] for i in range(num_kse_layers)
             ]
             self.quest_cg_max_bs = max_bs
             self.quest_num_kse_layers = num_kse_layers

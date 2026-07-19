@@ -30,6 +30,11 @@ try:
 except ImportError:
     chunkkv_fa3_fill_triton = None
 
+try:
+    from sglang.srt.layers.attention.utils import quest_fa3_fill_triton
+except ImportError:
+    quest_fa3_fill_triton = None
+
 if TYPE_CHECKING:
     from sglang.srt.mem_cache.memory_pool import KVCache, ReqToTokenPool
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
@@ -980,7 +985,113 @@ class KSEController:
         page_size = self.config.page_size
         backend_page_size = attn_backend.page_size
         pages_per_sparse = page_size // backend_page_size
+
+        # Try fused Triton kernel path
+        if (
+            quest_fa3_fill_triton is not None
+            and hasattr(attn_backend, "quest_page_table_flat")
+        ):
+            self._fill_sparse_bufs_fa3_kernel(
+                attn_backend, results, forward_batch,
+                full_page_table, full_cache_seqlens, bs, actual_bs,
+                pages_per_sparse,
+            )
+            return
+
+        # Fallback: Python loop
+        self._fill_sparse_bufs_fa3_fallback(
+            attn_backend, results, forward_batch,
+            full_page_table, full_cache_seqlens, bs, actual_bs,
+            pages_per_sparse,
+        )
+
+    def _fill_sparse_bufs_fa3_kernel(
+        self,
+        attn_backend: Any,
+        results: dict,
+        forward_batch: "ForwardBatch",
+        full_page_table: "torch.Tensor",
+        full_cache_seqlens: "torch.Tensor",
+        bs: int,
+        actual_bs: int,
+        pages_per_sparse: int,
+    ) -> None:
+        """Fused Triton kernel path for fa3 per-layer page_table fill."""
+        num_layers = len(self._batch_layer_ids)
+        first_result = results[self._batch_layer_ids[0]]
+        sparse_mask = first_result.sparse_mask[:actual_bs]
+
+        # Stack per-layer selections into [num_layers, actual_bs, max_sel]
+        max_sel = max(
+            results[lid].selected_indices.shape[1]
+            for lid in self._batch_layer_ids
+            if lid in results
+        )
+        all_indices = torch.zeros(
+            num_layers, actual_bs, max_sel,
+            dtype=torch.int32, device=sparse_mask.device,
+        )
+        all_valid_lengths = torch.zeros(
+            num_layers, actual_bs,
+            dtype=torch.int32, device=sparse_mask.device,
+        )
+        for lid_idx, lid in enumerate(self._batch_layer_ids):
+            if lid in results:
+                r = results[lid]
+                ms = r.selected_indices.shape[1]
+                all_indices[lid_idx, :actual_bs, :ms] = r.selected_indices[:actual_bs]
+                all_valid_lengths[lid_idx, :actual_bs] = r.valid_lengths[:actual_bs]
+
+        if actual_bs < bs:
+            full_sparse_mask = torch.zeros(
+                bs, dtype=torch.bool, device=sparse_mask.device
+            )
+            full_sparse_mask[:actual_bs] = sparse_mask
+        else:
+            full_sparse_mask = sparse_mask
+
+        page_block = triton.next_power_of_2(max(pages_per_sparse, 1))
+        if page_block < 16:
+            page_block = 16
+
+        quest_fa3_fill_triton[(num_layers,)](
+            all_indices,
+            all_valid_lengths,
+            full_sparse_mask,
+            full_page_table,
+            full_cache_seqlens,
+            attn_backend.quest_page_table_flat,
+            attn_backend.quest_cache_seqlens_flat,
+            sel_stride_layer=all_indices.stride(0),
+            sel_stride_row=all_indices.stride(1),
+            vl_stride=all_valid_lengths.stride(0),
+            full_pt_stride_row=full_page_table.stride(0),
+            out_pt_stride_layer=attn_backend.quest_page_table_flat.stride(0),
+            out_pt_stride_row=attn_backend.quest_page_table_flat.stride(1),
+            out_sl_stride=attn_backend.quest_cache_seqlens_flat.stride(0),
+            num_reqs=bs,
+            pages_per_sparse=pages_per_sparse,
+            max_sparse_cols=attn_backend.quest_max_sparse_backend_pages,
+            PAGE_BLOCK=page_block,
+            COPY_BLOCK=512,
+        )
+
+    def _fill_sparse_bufs_fa3_fallback(
+        self,
+        attn_backend: Any,
+        results: dict,
+        forward_batch: "ForwardBatch",
+        full_page_table: "torch.Tensor",
+        full_cache_seqlens: "torch.Tensor",
+        bs: int,
+        actual_bs: int,
+        pages_per_sparse: int,
+    ) -> None:
+        """Python fallback for fa3 per-layer page_table fill."""
+        import torch
+
         max_backend_cols = full_page_table.shape[1]
+        backend_page_size = attn_backend.page_size
         offsets = torch.arange(
             pages_per_sparse, device=full_page_table.device
         )

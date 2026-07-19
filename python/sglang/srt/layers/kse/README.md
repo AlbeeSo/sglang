@@ -343,6 +343,27 @@ SwapInAdapter (extends MetadataAdapter)
 
 ---
 
+## Deployment Note: RadixCache Compatibility
+
+EVICT and SWAP retention modes (ChunkKV default, StreamingLLM default, Quest swap-in) require `--disable-radix-cache`. This disables sglang's prefix sharing — requests with shared prefixes (system prompts, few-shot examples) will re-prefill independently.
+
+**Trade-off**: Disabling RadixCache increases TTFT for shared-prefix workloads, but enables GPU memory savings (86-100% KV freed) which can support significantly higher concurrent request density. Evaluate based on your workload characteristics.
+
+| Mode | RadixCache | Memory Savings | Best For |
+|------|-----------|----------------|----------|
+| Quest MASK | Compatible | None | Long-context decode acceleration (128K+) |
+| ChunkKV MASK | Compatible | None | Moderate ITL improvement with prefix reuse |
+| ChunkKV EVICT | Incompatible | 86% KV freed | Long-context QA, high-concurrency serving with unique prompts |
+| StreamingLLM EVICT | Incompatible | Flat memory | Streaming chat without history recall |
+| Quest SWAP | Incompatible | 100% GPU freed | Maximum memory efficiency (research, offline) |
+
+**Guidance**:
+- Prefix-heavy workloads (multi-turn chat with long system prompt): prefer MASK modes or evaluate TTFT trade-off carefully
+- Unique-prompt or ultra-long-context workloads: EVICT modes provide clear memory and latency benefits
+- Mixed workloads: consider running separate KSE and non-KSE instances
+
+---
+
 ## Performance
 
 Tested on Qwen3-32B-BF16, 4x H20, TP=4, page_size=32.
